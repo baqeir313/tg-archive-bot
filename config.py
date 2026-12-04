@@ -53,6 +53,7 @@ class Config:
     database_path: str = "data/library.db"
     channel_id: str | int = ""
     channel_username: str | None = None
+    classroom_review_chat_id: str | int | None = None
 
     @property
     def super_admin_id(self) -> int:
@@ -87,6 +88,10 @@ def load_config() -> Config:
     ).strip()
 
     database_path = os.getenv("DATABASE_PATH", "data/library.db").strip()
+    classroom_review_raw = os.getenv("CLASSROOM_REVIEW_CHAT_ID", "").strip()
+    classroom_review_chat_id: str | int | None = (
+        parse_channel_id(classroom_review_raw) if classroom_review_raw else None
+    )
 
     errors: list[str] = []
 
@@ -156,6 +161,7 @@ def load_config() -> Config:
         database_path=database_path,
         channel_id=main_channel_id,
         channel_username=main_channel_username,
+        classroom_review_chat_id=classroom_review_chat_id,
     )
 
 

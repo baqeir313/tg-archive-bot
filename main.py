@@ -196,12 +196,14 @@ async def on_startup(bot: Bot, dispatcher: Dispatcher) -> None:
     # Initialize the feature schemas at startup so legacy databases are
     # upgraded before an administrator presses any Exam Hub or approval button.
     from database import approvals as approvals_db
+    from database import classroom_inbox as classroom_inbox_db
     from database import exam_hub as exam_hub_db
     from database.student_profiles import init_student_profiles_schema
 
     await approvals_db.ensure_approval_schema(config.database_path)
     await exam_hub_db.init_exam_hub_schema(config.database_path)
     await init_student_profiles_schema(config.database_path)
+    await classroom_inbox_db.init_classroom_inbox_schema(config.database_path)
 
     bot_user = await bot.get_me()
     logger.info("Bot authenticated: @%s (ID: %s)", bot_user.username, bot_user.id)
@@ -226,10 +228,14 @@ async def main() -> None:
     logger = logging.getLogger("main")
     logger.info("Booting Academic Archiving System...")
 
-    bot = Bot(
-        token=config.bot_token,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
+    import os
+    proxy_url = os.getenv('TG_PROXY', '').strip()
+    bot_kwargs = {'token': config.bot_token, 'default': DefaultBotProperties(parse_mode=ParseMode.HTML)}
+    if proxy_url:
+        from aiogram.client.session.aiohttp import AiohttpSession
+        bot_kwargs['session'] = AiohttpSession(proxy=proxy_url)
+        logger.info('Using Telegram proxy: ' + proxy_url)
+    bot = Bot(**bot_kwargs)
     storage = MemoryStorage()
     dp = Dispatcher(storage=storage)
 
