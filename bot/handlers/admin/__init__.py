@@ -7,6 +7,8 @@ admin_router = Router(name='admin_master_router')
 
 
 def _admin_message(event: Message) -> bool:
+    if not event.chat or event.chat.type != 'private':
+        return False
     if not event.from_user or not is_admin(event.from_user.id):
         return False
     # Public commands must reach student_router even during an admin FSM flow.
@@ -16,7 +18,11 @@ def _admin_message(event: Message) -> bool:
 
 
 def _admin_callback(event: CallbackQuery) -> bool:
-    return is_admin(event.from_user.id) and not (event.data or '').startswith('std:')
+    return (
+        bool(event.from_user)
+        and is_admin(event.from_user.id)
+        and not (event.data or '').startswith(('std:', 'cr:'))
+    )
 
 
 admin_router.message.filter(_admin_message)

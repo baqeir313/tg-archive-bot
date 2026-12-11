@@ -70,6 +70,15 @@ class FakeReviewSession(BaseSession):
                 caption=getattr(method, "caption", None),
                 reply_markup=getattr(method, "reply_markup", None),
             )
+        if name == "SendMessage":
+            return Message(
+                message_id=999,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=int(method.chat_id), type="supergroup"),
+                from_user=User(id=bot.id, is_bot=True, first_name="Test Bot"),
+                text=getattr(method, "text", None),
+                reply_markup=getattr(method, "reply_markup", None),
+            )
         if name == "GetMe":
             return User(id=bot.id, first_name="Test Bot", is_bot=True, username="test_bot")
         return True
@@ -79,7 +88,14 @@ class ClassroomReviewTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.dp = Dispatcher()
+        if root_router.parent_router is not None:
+            root_router._parent_router = None
         cls.dp.include_router(root_router)
+
+    @classmethod
+    def tearDownClass(cls):
+        if root_router.parent_router is cls.dp:
+            root_router._parent_router = None
 
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -549,6 +565,63 @@ class ClassroomReviewTests(unittest.IsolatedAsyncioTestCase):
         h_nm = "notmod123456"
         await self._send_cb(cr.cb_ed(self.subject_id, "lecture", 1, h_nm))
         self.assertEqual((await classroom_inbox.get_item_by_hash(self.db_path, h_nm))["status"], "pending")
+
+    # ------------------------------------------------------------------
+    # 8. Group message silence + admin-only /chatid command
+    # ------------------------------------------------------------------
+    async def test_group_messages_silently_ignored_and_chatid_for_admins_only(self):
+        async def feed_group_msg(*, chat_type: str, chat_id: int, user_id: int, text=None, document=None, photo=None, reply_to=None):
+            self.update_id += 1
+            msg = Message(
+                message_id=700 + self.update_id,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=chat_id, type=chat_type, title="Admins Group"),
+                from_user=User(id=user_id, first_name="مستخدم", is_bot=False),
+                text=text,
+                document=document,
+                photo=photo,
+                reply_to_message=reply_to,
+            )
+            await self.dp.feed_update(self.bot, Update(update_id=self.update_id, message=msg))
+
+        replied_base = self._build_message(chat_id=REVIEW_CHAT_ID, message_id=501)
+        doc = Document(file_id="grp_doc_1", file_unique_id="gd1", file_name="notes.pdf")
+        photo = [PhotoSize(file_id="grp_ph_1", file_unique_id="gp1", width=800, height=600)]
+
+        # Admin & non-admin sending normal messages, files, photos, replies, and admin commands in groups -> total silence
+        for chat_type, cid in (("group", -555111222), ("supergroup", REVIEW_CHAT_ID)):
+            for uid in (ADMIN_1, NON_ADMIN):
+                await feed_group_msg(chat_type=chat_type, chat_id=cid, user_id=uid, text="مرحبا يا شباب")
+                await feed_group_msg(chat_type=chat_type, chat_id=cid, user_id=uid, text="/admin")
+                await feed_group_msg(chat_type=chat_type, chat_id=cid, user_id=uid, text="/upload")
+                await feed_group_msg(chat_type=chat_type, chat_id=cid, user_id=uid, text="/start")
+                await feed_group_msg(chat_type=chat_type, chat_id=cid, user_id=uid, document=doc)
+                await feed_group_msg(chat_type=chat_type, chat_id=cid, user_id=uid, photo=photo)
+                await feed_group_msg(chat_type=chat_type, chat_id=cid, user_id=uid, text="رد على رسالة", reply_to=replied_base)
+
+        # Non-admin sending /chatid in group & supergroup -> silently ignored
+        await feed_group_msg(chat_type="group", chat_id=-555111222, user_id=NON_ADMIN, text="/chatid")
+        await feed_group_msg(chat_type="supergroup", chat_id=REVIEW_CHAT_ID, user_id=NON_ADMIN, text="/chatid")
+
+        self.assertEqual(len(self.session.calls), 0, f"Expected zero bot calls, got: {self.session.calls}")
+
+        # Admin sending /chatid in group & supergroup -> replies with exact chat.id
+        await feed_group_msg(chat_type="group", chat_id=-555111222, user_id=ADMIN_1, text="/chatid")
+        await feed_group_msg(chat_type="supergroup", chat_id=REVIEW_CHAT_ID, user_id=ADMIN_2, text="/chatid@test_bot")
+        # Mentioning another bot should be ignored silently
+        await feed_group_msg(chat_type="supergroup", chat_id=REVIEW_CHAT_ID, user_id=ADMIN_2, text="/chatid@other_bot")
+
+        send_calls = [c for c in self.session.calls if type(c).__name__ == "SendMessage"]
+        self.assertEqual(len(send_calls), 2)
+        self.assertEqual(send_calls[0].chat_id, -555111222)
+        self.assertIn("-555111222", send_calls[0].text)
+        self.assertEqual(send_calls[1].chat_id, REVIEW_CHAT_ID)
+        self.assertIn(str(REVIEW_CHAT_ID), send_calls[1].text)
+
+        # Classroom review CallbackQuery still works normally in review group
+        h_ok = "grpbtn123456"
+        await self._send_cb(cr.cb_ed(self.subject_id, "lecture", 1, h_ok), user_id=ADMIN_1)
+        self.assertEqual((await classroom_inbox.get_item_by_hash(self.db_path, h_ok))["status"], "pending")
 
 
 if __name__ == "__main__":
