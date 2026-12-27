@@ -394,6 +394,46 @@ def duplicate_conflict_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def replace_mode_keyboard(back_callback: str | None = None) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="🔄 استبدال بنفس الرسالة (حفظ الرابط والترتيب)",
+                callback_data=PubNav(action="replace_in_place").pack(),
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🗑 حذف وإعادة نشر برسالة جديدة",
+                callback_data=PubNav(action="replace_repost").pack(),
+            )
+        ],
+    ]
+    if back_callback:
+        rows.append([InlineKeyboardButton(text="‹ رجوع", callback_data=back_callback)])
+    rows.append([InlineKeyboardButton(text="❌ إلغاء", callback_data=PubNav(action="cancel").pack())])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def replace_fallback_repost_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🗑 حذف وإعادة نشر برسالة جديدة",
+                    callback_data=PubNav(action="replace_repost").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ إلغاء",
+                    callback_data=PubNav(action="cancel").pack(),
+                )
+            ],
+        ]
+    )
+
+
 def confirmation_publish_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -548,6 +588,8 @@ __all__ = [
     "number_selection_keyboard",
     "numbers_grid_keyboard",
     "duplicate_conflict_keyboard",
+    "replace_mode_keyboard",
+    "replace_fallback_repost_keyboard",
     "confirmation_publish_keyboard",
     "publish_success_keyboard",
     "build_broadcast_toggles_keyboard",

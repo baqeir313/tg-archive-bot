@@ -359,7 +359,7 @@ async def unpin_message(
     return False
 
 
-async def replace_media(
+async def replace_media_detailed(
     bot: Bot,
     chat_id: Union[str, int],
     message_id: int,
@@ -369,7 +369,7 @@ async def replace_media(
     parse_mode: str = "HTML",
     reply_markup: Optional[InlineKeyboardMarkup] = None,
     max_retries: int = 3,
-) -> bool:
+) -> tuple[bool, str]:
     target_id = _resolve_chat_id(chat_id)
     safe_caption = _truncate_caption(caption)
 
@@ -391,6 +391,7 @@ async def replace_media(
         media = InputMediaDocument(**media_kwargs)
 
     retries = 0
+    last_err = ""
     while retries < max_retries:
         try:
             await bot.edit_message_media(
@@ -399,24 +400,54 @@ async def replace_media(
                 media=media,
                 reply_markup=reply_markup,
             )
-            return True
+            return True, ""
 
         except TelegramRetryAfter as e:
             retries += 1
+            last_err = str(e)
             await asyncio.sleep(e.retry_after + 0.5)
+
+        except TelegramForbiddenError as e:
+            logger.error("Bot lacks permission to replace media in %s: %s", target_id, e)
+            return False, str(e)
 
         except TelegramBadRequest as e:
             err = str(e).lower()
             if "message is not modified" in err:
-                return True
+                return True, ""
             logger.warning("Failed to replace media for message %s in %s: %s", message_id, target_id, e)
-            return False
+            return False, str(e)
 
         except Exception as e:
             logger.error("Unexpected error replacing media for message %s: %s", message_id, e)
-            return False
+            return False, str(e)
 
-    return False
+    return False, last_err or "تعذر استبدال الوسائط بعد عدة محاولات."
+
+
+async def replace_media(
+    bot: Bot,
+    chat_id: Union[str, int],
+    message_id: int,
+    file_id: str,
+    content_type: str,
+    caption: str = "",
+    parse_mode: str = "HTML",
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    max_retries: int = 3,
+) -> bool:
+    ok, _ = await replace_media_detailed(
+        bot=bot,
+        chat_id=chat_id,
+        message_id=message_id,
+        file_id=file_id,
+        content_type=content_type,
+        caption=caption,
+        parse_mode=parse_mode,
+        reply_markup=reply_markup,
+        max_retries=max_retries,
+    )
+    return ok
 
 
 async def broadcast_announcement(

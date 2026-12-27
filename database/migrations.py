@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +14,10 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 MAX_BACKUPS = 7
+_CLEAN_ESF_FK_RE = re.compile(
+    r"REFERENCES\s+[\"`\[]?exam_summaries[\"`\]]?\s*\(\s*id\s*\)",
+    re.IGNORECASE,
+)
 
 __all__ = [
     "backup_database",
@@ -137,7 +142,17 @@ async def _rebuild_exam_summary_files_if_broken(conn: aiosqlite.Connection) -> N
     if not row:
         return
     table_sql = str(row[0] if isinstance(row, tuple) else row["sql"] or "")
-    if "exam_summaries_old" not in table_sql.lower():
+    has_clean_fk = bool(_CLEAN_ESF_FK_RE.search(table_sql))
+    if (
+        "exam_summaries_old" not in table_sql.lower()
+        and "exam_summaries_new" not in table_sql.lower()
+        and has_clean_fk
+    ):
+        esf_cols = await get_table_columns(conn, "exam_summary_files")
+        if "file_name" not in esf_cols:
+            await conn.execute(
+                "ALTER TABLE exam_summary_files ADD COLUMN file_name TEXT NOT NULL DEFAULT '';"
+            )
         return
 
     existing_cols = await get_table_columns(conn, "exam_summary_files")
@@ -147,6 +162,7 @@ async def _rebuild_exam_summary_files_if_broken(conn: aiosqlite.Connection) -> N
         "position",
         "file_id",
         "content_type",
+        "file_name",
         "channel_id",
         "message_id",
         "post_url",
@@ -175,6 +191,7 @@ async def _rebuild_exam_summary_files_if_broken(conn: aiosqlite.Connection) -> N
                 position INTEGER NOT NULL DEFAULT 1,
                 file_id TEXT NOT NULL DEFAULT '',
                 content_type TEXT NOT NULL DEFAULT 'document',
+                file_name TEXT NOT NULL DEFAULT '',
                 channel_id TEXT NOT NULL DEFAULT '',
                 message_id INTEGER NOT NULL DEFAULT 0,
                 post_url TEXT NOT NULL DEFAULT '',
@@ -282,6 +299,10 @@ async def migrate_schema(db_path: str) -> bool:
                         department_id INTEGER DEFAULT 0,
                         selected_stages TEXT DEFAULT '',
                         current_course INTEGER DEFAULT 0,
+                        last_college_scope TEXT NOT NULL DEFAULT '',
+                        last_summary_dept_id INTEGER NOT NULL DEFAULT 0,
+                        last_summary_year INTEGER NOT NULL DEFAULT 0,
+                        last_summary_course INTEGER NOT NULL DEFAULT 0,
                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     );
                     """
@@ -292,6 +313,14 @@ async def migrate_schema(db_path: str) -> bool:
                     await conn.execute("ALTER TABLE admin_preferences ADD COLUMN current_course INTEGER DEFAULT 0;")
                 if "selected_stages" not in pref_cols:
                     await conn.execute("ALTER TABLE admin_preferences ADD COLUMN selected_stages TEXT DEFAULT '';")
+                if "last_college_scope" not in pref_cols:
+                    await conn.execute("ALTER TABLE admin_preferences ADD COLUMN last_college_scope TEXT NOT NULL DEFAULT '';")
+                if "last_summary_dept_id" not in pref_cols:
+                    await conn.execute("ALTER TABLE admin_preferences ADD COLUMN last_summary_dept_id INTEGER NOT NULL DEFAULT 0;")
+                if "last_summary_year" not in pref_cols:
+                    await conn.execute("ALTER TABLE admin_preferences ADD COLUMN last_summary_year INTEGER NOT NULL DEFAULT 0;")
+                if "last_summary_course" not in pref_cols:
+                    await conn.execute("ALTER TABLE admin_preferences ADD COLUMN last_summary_course INTEGER NOT NULL DEFAULT 0;")
 
             if "admin_actions" not in existing_tables:
                 await conn.execute(
@@ -536,8 +565,17 @@ async def migrate_schema(db_path: str) -> bool:
             )
 
             await conn.commit()
-            logger.info("All schema migrations and performance indexes applied successfully.")
-            return True
+
+        # Run idempotent exam_hub schema upgrades (exam_bundles CHECK, exam_summaries rebuild,
+        # exam_summary_files FK guard, message ID & college_scope backfills, cross-college cleanup).
+        try:
+            from .exam_hub import init_exam_hub_schema
+        except ImportError:
+            from database.exam_hub import init_exam_hub_schema
+        await init_exam_hub_schema(db_path, force=True)
+
+        logger.info("All schema migrations and performance indexes applied successfully.")
+        return True
 
     except Exception as e:
         logger.exception("Fatal error during schema migration: %s", e)

@@ -12,8 +12,9 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from config import config, is_admin
 from database import db
 from database.message_registry import get_registered_messages, register_message
-from bot.services import index_manager, main_index_manager, message_manager
+from bot.services import index_manager, lecture_services, main_index_manager, message_manager
 from bot.utils.telegram import build_post_url, get_content_type_label
+from bot.keyboards.publishing import replace_fallback_repost_keyboard, replace_mode_keyboard
 try:
     from bot.keyboards import AdminNav, PubNav, YEAR_LABELS, COURSE_LABELS, KIND_LABELS, cancel_admin_keyboard
 except ImportError:
@@ -484,6 +485,92 @@ async def cb_publish_replace_confirm(callback: CallbackQuery, state: FSMContext)
     await callback.answer()
     data = await state.get_data()
     num = data.get('conflict_num', 1)
+    kind_label = KIND_LABELS.get(data.get('content_kind', 'lecture'), data.get('content_kind', 'lecture'))
+    await state.update_data(item_number=num, part_number=0, is_part=False)
+    if callback.message and isinstance(callback.message, Message):
+        await callback.message.edit_text(
+            f'🔄 <b>اختر طريقة استبدال {kind_label} #{num}:</b>\n'
+            '━━━━━━━━━━━━━━━━━━━━━\n'
+            '• <b>استبدال بنفس الرسالة:</b> يُحدّث الملف داخل نفس الرسالة ويحفظ الرابط والترتيب الأصلي في القناة والفهرس.\n'
+            '• <b>حذف وإعادة نشر:</b> يحذف الرسالة القديمة وينشر الملف الجديد برسالة جديدة ويحدّث الفهارس.',
+            reply_markup=replace_mode_keyboard(),
+            parse_mode='HTML',
+        )
+
+
+@router.callback_query(PublishStates.handling_duplicate, PubNav.filter(F.action == 'replace_in_place'))
+async def cb_publish_replace_in_place(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer('ليس لديك صلاحيات المشرف.', show_alert=True)
+        return
+    user_id = callback.from_user.id
+    if user_id in _publishing_users:
+        await callback.answer('⏳ عملية استبدال جارية بالفعل...', show_alert=False)
+        return
+    _publishing_users.add(user_id)
+    try:
+        data = await state.get_data()
+        existing_lecture_id = int(data.get('existing_lecture_id') or 0)
+        file_id = str(data.get('file_id') or '')
+        content_type = str(data.get('content_type') or 'document')
+        if not existing_lecture_id or not file_id:
+            await state.clear()
+            await callback.answer('بيانات الاستبدال غير مكتملة، يرجى البدء مجدداً.', show_alert=True)
+            return
+
+        await callback.answer('⏳ جاري الاستبدال بنفس الرسالة...')
+        res = await lecture_services.replace_lecture_in_place(
+            bot=bot,
+            db_path=config.database_path,
+            lecture_id=existing_lecture_id,
+            new_file_id=file_id,
+            new_content_type=content_type,
+            admin_id=user_id,
+            admin_name=callback.from_user.full_name,
+        )
+        if not res.success:
+            if callback.message and isinstance(callback.message, Message):
+                await callback.message.edit_text(
+                    f'⚠️ <b>تعذر الاستبدال في نفس الرسالة:</b>\n{html.escape(res.error_message or "")}\n\n'
+                    'يمكنك المتابعة بضغطة واحدة عبر خيار الحذف وإعادة النشر:',
+                    reply_markup=replace_fallback_repost_keyboard(),
+                    parse_mode='HTML',
+                )
+            return
+
+        await state.clear()
+        post_url = str(res.post_url or '')
+        subject_name = str(data.get('subject_name') or '')
+        item_num = int(data.get('conflict_num') or data.get('item_number') or 1)
+        success_text = (
+            '✅ <b>تم استبدال الملف بنفس الرسالة بنجاح (مع حفظ الرابط والترتيب)!</b>\n'
+            '━━━━━━━━━━━━━━━━━━━━━\n'
+            f'• المادة: <b>{html.escape(subject_name)}</b>\n'
+            f'• الرقم: <b>#{item_num}</b>\n'
+        )
+        if post_url:
+            success_text += f'\n🔗 <a href="{html.escape(post_url, quote=True)}">عرض المنشور في القناة</a>'
+        if callback.message and isinstance(callback.message, Message):
+            kb = (
+                publish_success_keyboard(post_url)
+                if post_url
+                else InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text='🚀 نشر ملف آخر', callback_data=PubNav(action='start').pack())],
+                        [InlineKeyboardButton(text='‹ رجوع للوحة التحكم', callback_data=AdminNav(action='panel').pack())],
+                    ]
+                )
+            )
+            await callback.message.edit_text(success_text, reply_markup=kb, parse_mode='HTML')
+    finally:
+        _publishing_users.discard(user_id)
+
+
+@router.callback_query(PublishStates.handling_duplicate, PubNav.filter(F.action == 'replace_repost'))
+async def cb_publish_replace_repost(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    data = await state.get_data()
+    num = data.get('conflict_num', 1)
     await state.update_data(item_number=num, part_number=0, replace_mode=True, is_part=False)
     await show_confirmation_card(callback, state)
 
@@ -620,7 +707,14 @@ async def _execute_final_publish_locked(callback: CallbackQuery, callback_data: 
 
             if replace_mode and data.get('existing_lecture_id'):
                 lecture_id = int(data.get('existing_lecture_id'))
-                await conn.execute(f'UPDATE lectures SET {col_url} = ?, file_id = ?, message_id = ? WHERE id = ?;', (post_url, file_id, sent_msg.message_id, lecture_id))
+                await conn.execute(
+                    f'UPDATE lectures SET {col_url} = ?, file_id = ?, content_type = ?, message_id = ? WHERE id = ?;',
+                    (post_url, file_id, content_type, sent_msg.message_id, lecture_id),
+                )
+                await conn.execute(
+                    "DELETE FROM message_registry WHERE entity_type = 'lecture' AND entity_id = ?;",
+                    (lecture_id,),
+                )
             elif is_part or (has_part_col and part_number > 0):
                 if has_part_col:
                     await conn.execute(

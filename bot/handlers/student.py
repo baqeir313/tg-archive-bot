@@ -14,7 +14,9 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from bot.keyboards.common import COURSE_LABELS, YEAR_LABELS
 from bot.keyboards.student import (
-    StudentNav, clean_label, courses_keyboard, departments_keyboard, lecture_label,
+    COLLEGE_LABELS, EXAM_TYPE_LABELS, EXAM_TYPE_SHORT, StudentNav, clean_label,
+    courses_keyboard, decode_college_scope, departments_keyboard, exam_colleges_keyboard,
+    exam_summaries_keyboard, exam_types_keyboard, exam_years_keyboard, lecture_label,
     lectures_keyboard, safe_url, stages_keyboard, subjects_keyboard,
 )
 from bot.utils.telegram import build_post_url, clean_channel_id
@@ -25,6 +27,7 @@ logger = logging.getLogger(__name__)
 router = Router(name="student_router")
 router.message.filter(F.chat.type == "private", F.from_user)
 _sending: set[tuple[int, int]] = set()
+_sending_exams: set[tuple[int, int]] = set()
 _last_user_ping: dict[int, float] = {}
 
 
@@ -90,13 +93,22 @@ async def _subjects(event: Message | CallbackQuery, dept_id: int, stage: int, co
         await _departments(event)
         return
     items, page, pages = await catalog.get_subjects_page(config.database_path, dept_id, stage, course, page)
+    has_exams = await catalog.has_published_exam_summaries(config.database_path, dept_id, stage)
     text = (
         "🎓 <b>أهلاً بك في مكتبة المحاضرات</b>\n"
         f"🏛️ {html.escape(clean_label(department['name'], 160))}\n"
         f"{YEAR_LABELS[stage]} | {COURSE_LABELS[course]}\n\n"
         + ("اختر المادة:" if items else "لا توجد مواد مضافة لهذا الكورس حالياً.")
     )
-    await _render(event, text, subjects_keyboard(items, dept_id, stage, course, page, pages, is_admin(_actor_id(event))))
+    await _render(
+        event,
+        text,
+        subjects_keyboard(
+            items, dept_id, stage, course, page, pages,
+            is_admin(_actor_id(event)),
+            has_exam_summaries=has_exams,
+        ),
+    )
 
 
 async def _subject_index_url(subject: dict) -> str:
@@ -204,6 +216,236 @@ async def deliver_lecture(bot: Bot, user_id: int, lecture: dict) -> bool:
     return False
 
 
+async def _exam_colleges(event: CallbackQuery) -> None:
+    colleges = await catalog.get_exam_colleges(config.database_path)
+    if not colleges:
+        await _notice(event, "لا توجد ملخصات امتحانية منشورة حالياً.")
+        return
+    text = (
+        "📝 <b>ملخصات الامتحانات</b>\n"
+        "اختر الكلية لتصفّح الملخصات المتاحة فقط:"
+    )
+    await _render(event, text, exam_colleges_keyboard(colleges, is_admin(_actor_id(event))))
+
+
+async def _exam_years(event: CallbackQuery, college_scope: str, dept_id: int = 0) -> None:
+    years = await catalog.get_exam_years(config.database_path, college_scope, dept_id=dept_id or None)
+    if not years:
+        await _notice(event, "لا توجد ملخصات امتحانية منشورة لهذه الكلية حالياً.")
+        return
+    col_label = html.escape(COLLEGE_LABELS.get(college_scope, "الكلية"))
+    header = f"📝 <b>ملخصات الامتحانات — {col_label}</b>\n"
+    if dept_id > 0:
+        department = await db.get_department_by_id(config.database_path, dept_id)
+        if department:
+            header += f"🏛️ {html.escape(clean_label(department['name'], 160))}\n"
+    header += "اختر المرحلة الدراسية:"
+    await _render(event, header, exam_years_keyboard(years, college_scope, dept_id=dept_id, admin=is_admin(_actor_id(event))))
+
+
+async def _exam_types(
+    event: CallbackQuery, college_scope: str, stage: int, dept_id: int = 0, course: int = 0,
+) -> None:
+    if stage not in YEAR_LABELS:
+        await _exam_years(event, college_scope, dept_id=dept_id)
+        return
+    exam_types = await catalog.get_exam_types(
+        config.database_path, college_scope, stage, dept_id=dept_id or None,
+    )
+    if not exam_types:
+        await _notice(event, "لا توجد ملخصات امتحانية منشورة لهذه المرحلة حالياً.")
+        return
+    col_label = html.escape(COLLEGE_LABELS.get(college_scope, "الكلية"))
+    colleges = await catalog.get_exam_colleges(config.database_path)
+    header = f"📝 <b>ملخصات الامتحانات — {col_label}</b>\n"
+    if dept_id > 0:
+        department = await db.get_department_by_id(config.database_path, dept_id)
+        if department:
+            header += f"🏛️ {html.escape(clean_label(department['name'], 160))}\n"
+    header += f"{YEAR_LABELS[stage]}\n\nاختر نوع الامتحان:"
+    await _render(
+        event,
+        header,
+        exam_types_keyboard(
+            exam_types,
+            college_scope,
+            stage,
+            dept_id=dept_id,
+            course=course,
+            admin=is_admin(_actor_id(event)),
+            has_other_colleges=len(colleges) > 1,
+        ),
+    )
+
+
+async def _exam_list(
+    event: CallbackQuery, college_scope: str, dept_id: int, stage: int, exam_type: str, page: int = 1,
+) -> None:
+    if stage not in YEAR_LABELS or exam_type not in EXAM_TYPE_LABELS:
+        await _exam_colleges(event)
+        return
+    items, page, pages = await catalog.get_published_exam_summaries_page(
+        config.database_path, college_scope, stage, exam_type, dept_id=dept_id or None, page=page,
+    )
+    if not items:
+        await _exam_types(event, college_scope, stage, dept_id=dept_id)
+        return
+    col_label = html.escape(COLLEGE_LABELS.get(college_scope, "الكلية"))
+    et_label = html.escape(EXAM_TYPE_SHORT.get(exam_type, exam_type))
+    header = f"📝 <b>ملخصات {et_label} — {col_label}</b>\n{YEAR_LABELS[stage]}\n\nاختر الملخص لاستلامه هنا:"
+    await _render(
+        event,
+        header,
+        exam_summaries_keyboard(
+            items, college_scope, dept_id, stage, exam_type, page, pages, admin=is_admin(_actor_id(event)),
+        ),
+    )
+
+
+def _summary_caption(summary: dict) -> str:
+    subj = html.escape(clean_label(summary.get("subject_name") or "مادة", 160))
+    title = html.escape(clean_label(summary.get("title") or "", 160))
+    branch = "عملي" if str(summary.get("branch") or "").lower() == "lab" else "نظري"
+    et = html.escape(EXAM_TYPE_SHORT.get(str(summary.get("exam_type") or "").lower(), "امتحان"))
+    lines = [f"📝 <b>{subj} ({branch}) — {et}</b>"]
+    if title and title != subj:
+        lines.append(title)
+    pub = clean_label(summary.get("publisher_name") or "", 60)
+    if pub:
+        lines.append(f"✍️ نُشر بواسطة: <b>{html.escape(pub)}</b>")
+    return "\n".join(lines)
+
+
+async def _send_media_to_student(
+    bot: Bot, user_id: int, file_id: str, content_type: str, caption: str = "",
+) -> bool:
+    senders = {
+        "document": (bot.send_document, "document"),
+        "photo": (bot.send_photo, "photo"),
+        "video": (bot.send_video, "video"),
+        "audio": (bot.send_audio, "audio"),
+        "voice": (bot.send_voice, "voice"),
+        "animation": (bot.send_animation, "animation"),
+        "video_note": (bot.send_video_note, "video_note"),
+        "sticker": (bot.send_sticker, "sticker"),
+    }
+    sender, parameter = senders.get(content_type or "document", senders["document"])
+    kwargs = {"chat_id": user_id, parameter: file_id}
+    if caption and content_type not in {"video_note", "sticker"}:
+        kwargs.update(caption=caption, parse_mode="HTML")
+    await sender(**kwargs)
+    return True
+
+
+def _resolve_file_source(file_row: dict) -> tuple[str | int, int] | None:
+    main_ch = clean_channel_id(file_row.get("main_channel_id"))
+    main_mid = int(file_row.get("main_message_id") or 0)
+    if main_ch and main_mid > 0:
+        return main_ch, main_mid
+    lib_ch = clean_channel_id(file_row.get("channel_id"))
+    lib_mid = int(file_row.get("message_id") or 0)
+    if lib_ch and lib_mid > 0:
+        return lib_ch, lib_mid
+    for url_key in ("main_post_url", "post_url"):
+        if loc := _post_location(str(file_row.get(url_key) or "")):
+            return loc
+    return None
+
+
+async def deliver_exam_summary(bot: Bot, user_id: int, summary: dict, files: list[dict] | None = None) -> bool:
+    """Deliver a published exam summary (single or album) privately without channel writes."""
+    file_rows = list(files or [])
+    caption = _summary_caption(summary)
+
+    # 1) Album / structured exam_summary_files rows
+    if file_rows:
+        sent_any = False
+        last_idx = len(file_rows) - 1
+        for idx, row in enumerate(file_rows):
+            forwarded = False
+            source = _resolve_file_source(row)
+            if source:
+                try:
+                    await bot.forward_message(chat_id=user_id, from_chat_id=source[0], message_id=source[1])
+                    forwarded = True
+                    sent_any = True
+                except TelegramRetryAfter:
+                    raise
+                except Exception as exc:
+                    logger.info("Exam summary forward fallback: summary=%s pos=%s error=%s", summary.get("id"), idx + 1, type(exc).__name__)
+            if not forwarded:
+                fid = str(row.get("file_id") or "").strip()
+                if fid and fid.upper() != "LEGACY_LINK":
+                    try:
+                        await _send_media_to_student(
+                            bot, user_id, fid, str(row.get("content_type") or "document"),
+                            caption=caption if idx == last_idx else "",
+                        )
+                        sent_any = True
+                    except TelegramRetryAfter:
+                        raise
+                    except Exception as exc:
+                        logger.warning("Exam summary file unavailable: summary=%s pos=%s error=%s", summary.get("id"), idx + 1, type(exc).__name__)
+        if sent_any:
+            return True
+
+    # 2) Legacy / single-row summary record (supports main album message range)
+    sources: list[tuple[str | int, int]] = []
+    main_mid = int(summary.get("main_message_id") or 0)
+    first_mid = int(summary.get("first_message_id") or 0)
+    cap_mid = int(summary.get("caption_message_id") or 0)
+    lib_ch = clean_channel_id(summary.get("channel_id"))
+    lib_mid = int(summary.get("message_id") or 0)
+    main_ch = clean_channel_id(getattr(config, "main_channel_id", None))
+    url_loc = _post_location(str(summary.get("post_url") or ""))
+
+    if main_ch and first_mid > 0 and cap_mid >= first_mid and (cap_mid - first_mid) < 10:
+        sources = [(main_ch, mid) for mid in range(first_mid, cap_mid + 1)]
+    elif main_ch and main_mid > 0:
+        sources = [(main_ch, main_mid)]
+    elif lib_ch and lib_mid > 0:
+        sources = [(lib_ch, lib_mid)]
+    elif url_loc:
+        sources = [url_loc]
+
+    if sources:
+        sent_any = False
+        for src in sources:
+            try:
+                await bot.forward_message(chat_id=user_id, from_chat_id=src[0], message_id=src[1])
+                sent_any = True
+            except TelegramRetryAfter:
+                raise
+            except Exception as exc:
+                logger.info("Exam summary forward fallback: summary=%s error=%s", summary.get("id"), type(exc).__name__)
+                break
+        if sent_any:
+            return True
+
+    fid = str(summary.get("file_id") or "").strip()
+    if fid and fid.upper() != "LEGACY_LINK":
+        try:
+            await _send_media_to_student(
+                bot, user_id, fid, str(summary.get("content_type") or "document"), caption=caption,
+            )
+            return True
+        except TelegramRetryAfter:
+            raise
+        except Exception as exc:
+            logger.warning("Exam summary fallback send failed: summary=%s error=%s", summary.get("id"), type(exc).__name__)
+
+    url = safe_url(summary.get("post_url")) or safe_url(summary.get("bundle_post_url"))
+    markup = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🔗 فتح الملخص الأصلي", url=url),
+    ]]) if url else None
+    await bot.send_message(
+        chat_id=user_id,
+        text=("تعذّر إرسال الملخص مباشرة. تقدر تجرّب فتح منشوره الأصلي:" if url else "هذا الملخص غير متاح حالياً. يرجى إبلاغ إدارة المكتبة."),
+        reply_markup=markup,
+    )
+    return False
+
+
 @router.message(Command("start", "student", "browse"))
 async def student_start(message: Message) -> None:
     await show_student_home(message)
@@ -261,6 +503,20 @@ async def student_navigation(callback: CallbackQuery, callback_data: StudentNav,
         await _subjects(callback, nav.dept_id, nav.stage, nav.course, nav.page)
     elif nav.action == "open_subj":
         await _subject(callback, nav.subject_id, nav.page)
+    elif nav.action == "exam_colleges":
+        await _exam_colleges(callback)
+    elif nav.action == "exam_years":
+        scope = await catalog.get_student_college_scope(config.database_path, nav.dept_id) if nav.dept_id > 0 else None
+        if not scope:
+            await _exam_colleges(callback)
+            return
+        await _exam_years(callback, scope, dept_id=nav.dept_id)
+    elif nav.action == "exam_types":
+        scope = await catalog.get_student_college_scope(config.database_path, nav.dept_id) if nav.dept_id > 0 else None
+        if not scope:
+            await _exam_colleges(callback)
+            return
+        await _exam_types(callback, scope, nav.stage, dept_id=nav.dept_id, course=nav.course)
     elif nav.action == "get_lec":
         key = (callback.from_user.id, nav.lecture_id)
         if key in _sending:
@@ -285,6 +541,79 @@ async def student_navigation(callback: CallbackQuery, callback_data: StudentNav,
             _sending.discard(key)
     else:
         await _notice(callback, "هذا الزر قديم. ارجع إلى موادي لتحديث الواجهة.")
+
+
+@router.callback_query(F.data.startswith(("std:exc:", "std:exy:", "std:exl:", "std:exg:")))
+async def student_exam_navigation(callback: CallbackQuery, bot: Bot) -> None:
+    if not isinstance(callback.message, Message) or callback.message.chat.type != "private" or callback.message.chat.id != callback.from_user.id:
+        with suppress(TelegramBadRequest):
+            await callback.answer("افتح البوت بالخاص وأرسل /start.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    kind = parts[1] if len(parts) > 1 else ""
+    try:
+        if kind == "exc" and len(parts) == 3:
+            scope = decode_college_scope(parts[2])
+            if not scope:
+                raise ValueError("invalid college scope")
+            with suppress(TelegramBadRequest):
+                await callback.answer()
+            await _ping_student_activity(callback)
+            await _exam_years(callback, scope, dept_id=0)
+            return
+        if kind == "exy" and len(parts) == 5:
+            scope = decode_college_scope(parts[2])
+            dept_id, stage = int(parts[3]), int(parts[4])
+            if not scope or dept_id < 0 or stage not in YEAR_LABELS:
+                raise ValueError("invalid exam year callback")
+            with suppress(TelegramBadRequest):
+                await callback.answer()
+            await _ping_student_activity(callback)
+            await _exam_types(callback, scope, stage, dept_id=dept_id, course=0)
+            return
+        if kind == "exl" and len(parts) == 7:
+            scope = decode_college_scope(parts[2])
+            dept_id, stage, exam_type, page = int(parts[3]), int(parts[4]), parts[5].lower(), int(parts[6])
+            if not scope or dept_id < 0 or stage not in YEAR_LABELS or exam_type not in EXAM_TYPE_LABELS or page < 1:
+                raise ValueError("invalid exam list callback")
+            with suppress(TelegramBadRequest):
+                await callback.answer()
+            await _ping_student_activity(callback)
+            await _exam_list(callback, scope, dept_id, stage, exam_type, page)
+            return
+        if kind == "exg" and len(parts) == 3:
+            summary_id = int(parts[2])
+            if summary_id <= 0:
+                raise ValueError("invalid summary id")
+            with suppress(TelegramBadRequest):
+                await callback.answer()
+            await _ping_student_activity(callback)
+            key = (callback.from_user.id, summary_id)
+            if key in _sending_exams:
+                return
+            _sending_exams.add(key)
+            try:
+                summary = await catalog.get_exam_summary_by_id(config.database_path, summary_id)
+                if not summary:
+                    await _notice(callback, "هذا الملخص لم يعد متاحاً. حدّث القائمة.")
+                    return
+                files = await catalog.get_exam_summary_files(config.database_path, summary_id)
+                delivered = await deliver_exam_summary(bot, callback.from_user.id, summary, files)
+                if delivered:
+                    await _ping_student_activity(callback, download=True)
+            except TelegramRetryAfter as exc:
+                with suppress(TelegramRetryAfter, TelegramForbiddenError):
+                    await _notice(callback, f"طلبات كثيرة حالياً. جرّب بعد {exc.retry_after} ثانية.")
+            except TelegramForbiddenError:
+                logger.info("Student exam delivery forbidden: user=%s", callback.from_user.id)
+                await _ping_student_activity(callback, blocked=True)
+            finally:
+                _sending_exams.discard(key)
+            return
+    except (ValueError, TypeError):
+        pass
+    with suppress(TelegramBadRequest):
+        await callback.answer("اختيار غير صالح. افتح /start من جديد.", show_alert=True)
 
 
 @router.message()

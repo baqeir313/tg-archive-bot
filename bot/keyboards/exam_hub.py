@@ -1,7 +1,7 @@
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from bot.keyboards.navigation import AdminNav
-from bot.services.exam_hub import course_label, year_label
+from bot.services.exam_hub import course_label, short_exam_label, year_label
 
 class ExamHubNav(CallbackData, prefix="eh"):
     action: str
@@ -28,18 +28,30 @@ def _callback(action: str, **kwargs) -> str:
 
 def hub_home_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📝 نشر ملخص جديد", callback_data="ehw:start")],
+        [InlineKeyboardButton(text="📂 إدارة الملخصات (تعديل / استبدال / حذف)", callback_data="ehm:menu")],
+        [InlineKeyboardButton(text="⚙️ أدوات متقدمة (الحزم والفهارس)", callback_data=_callback("adv"))],
+        [InlineKeyboardButton(text="‹ الرجوع إلى لوحة التحكم", callback_data=AdminNav(action="panel").pack())],
+    ])
+
+def advanced_tools_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➕ إنشاء حزمة ملخصات جديدة (التميز / الذكاء)", callback_data=_callback("new"))],
         [InlineKeyboardButton(text="📦 إدارة الحزم وإضافة المواد والملخصات", callback_data=_callback("list"))],
         [InlineKeyboardButton(text="📂 بنك الملخصات (الموحد للكليتين)", callback_data="eh_bank:menu")],
         [InlineKeyboardButton(text="🗑️ حذف حزمة أو ملخص نهائياً", callback_data=_callback("del_hub"))],
-        [InlineKeyboardButton(text="‹ الرجوع إلى لوحة التحكم", callback_data=AdminNav(action="panel").pack())],
+        [InlineKeyboardButton(text="‹ رجوع لإدارة الملخصات", callback_data=_callback("home"))],
     ])
 
 def exam_type_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="🟡 امتحان المد (Mid)", callback_data=_callback("new_exam", exam_type="mid")),
-            InlineKeyboardButton(text="🔴 امتحان الفاينل (Final)", callback_data=_callback("new_exam", exam_type="final")),
+            InlineKeyboardButton(text="🟢 ميد (Mid)", callback_data=_callback("new_exam", exam_type="mid")),
+            InlineKeyboardButton(text="🔴 فاينل (Final)", callback_data=_callback("new_exam", exam_type="final")),
+        ],
+        [
+            InlineKeyboardButton(text="🟣 كويز (Quiz)", callback_data=_callback("new_exam", exam_type="quiz")),
+            InlineKeyboardButton(text="🔵 مراجعة (Review)", callback_data=_callback("new_exam", exam_type="review")),
         ],
         [InlineKeyboardButton(text="‹ رجوع", callback_data=_callback("new"))],
     ])
@@ -70,7 +82,7 @@ def courses_keyboard(courses: list[int], action: str, dept_id: int = 0, year: in
 def bundles_keyboard(bundles: list[dict], select_action: str = "bundle") -> InlineKeyboardMarkup:
     rows = []
     for b in bundles:
-        short = "المد" if str(b.get("exam_type")) == "mid" else "الفاينل"
+        short = short_exam_label(str(b.get("exam_type") or "mid"))
         col = b.get("department_name") or "الكلية"
         pub = "✅" if int(b.get("schedule_message_id") or 0) > 0 else "📝"
         lbl = f"{pub} {col} | ملخصات {short} | {year_label(int(b['academic_year']))} ({course_label(int(b['course']))})"

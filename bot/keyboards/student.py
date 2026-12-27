@@ -84,16 +84,173 @@ def courses_keyboard(dept_id: int, stage: int, admin: bool = False) -> InlineKey
     return _finish(rows, admin)
 
 
+EXAM_TYPE_LABELS: dict[str, str] = {
+    "mid": "🟡 ميد (Mid)",
+    "final": "🔴 فاينل (Final)",
+    "quiz": "🟣 كويز (Quiz)",
+    "review": "🔵 مراجعة (Review)",
+}
+EXAM_TYPE_SHORT: dict[str, str] = {
+    "mid": "ميد",
+    "final": "فاينل",
+    "quiz": "كويز",
+    "review": "مراجعة",
+}
+COLLEGE_LABELS: dict[str, str] = {
+    "excellence": "كلية التميز",
+    "ai": "كلية الذكاء الاصطناعي",
+}
+
+
+def encode_college_scope(scope: str) -> str:
+    return "ai" if str(scope or "").strip().lower() == "ai" else "ex"
+
+
+def decode_college_scope(code: str) -> str | None:
+    raw = str(code or "").strip().lower()
+    if raw == "ai":
+        return "ai"
+    if raw in ("ex", "excellence"):
+        return "excellence"
+    return None
+
+
+def exam_college_cb(college_scope: str) -> str:
+    return f"std:exc:{encode_college_scope(college_scope)}"
+
+
+def exam_years_cb(college_scope: str, dept_id: int, stage: int) -> str:
+    return f"std:exy:{encode_college_scope(college_scope)}:{int(dept_id)}:{int(stage)}"
+
+
+def exam_list_cb(college_scope: str, dept_id: int, stage: int, exam_type: str, page: int = 1) -> str:
+    return f"std:exl:{encode_college_scope(college_scope)}:{int(dept_id)}:{int(stage)}:{exam_type}:{max(1, int(page))}"
+
+
+def exam_get_cb(summary_id: int) -> str:
+    return f"std:exg:{int(summary_id)}"
+
+
 def subjects_keyboard(
     subjects: list[dict], dept_id: int, stage: int, course: int,
     page: int = 1, pages: int = 1, admin: bool = False,
+    has_exam_summaries: bool = False,
 ) -> InlineKeyboardMarkup:
     rows = [[button("📚 " + clean_label(item["name"]), "open_subj", subject_id=item["id"])] for item in subjects]
     if nav := _pager("subjects", page, pages, dept_id=dept_id, stage=stage, course=course):
         rows.append(nav)
+    if has_exam_summaries:
+        rows.append([button("📝 ملخصات الامتحانات", "exam_types", dept_id=dept_id, stage=stage, course=course)])
     rows.append([button("🔄 تحديث المواد", "subjects", dept_id=dept_id, stage=stage, course=course, page=page)])
     rows.append([button("🔁 تغيير الكورس", "pick_stage", dept_id=dept_id, stage=stage)])
     rows.append([button("⚙️ تغيير القسم والمرحلة", "change_settings")])
+    return _finish(rows, admin)
+
+
+def _exam_pager(
+    college_scope: str, dept_id: int, stage: int, exam_type: str, page: int, pages: int,
+) -> list[InlineKeyboardButton]:
+    if pages <= 1:
+        return []
+    row: list[InlineKeyboardButton] = []
+    if page > 1:
+        row.append(InlineKeyboardButton(
+            text="‹ السابق",
+            callback_data=exam_list_cb(college_scope, dept_id, stage, exam_type, page - 1),
+        ))
+    row.append(button(f"{page} / {pages}", "noop"))
+    if page < pages:
+        row.append(InlineKeyboardButton(
+            text="التالي ›",
+            callback_data=exam_list_cb(college_scope, dept_id, stage, exam_type, page + 1),
+        ))
+    return row
+
+
+def exam_colleges_keyboard(colleges: list[dict], admin: bool = False) -> InlineKeyboardMarkup:
+    rows = []
+    for item in colleges:
+        scope = str(item.get("college_scope") or "")
+        if scope not in COLLEGE_LABELS:
+            continue
+        icon = "🤖" if scope == "ai" else "🏛️"
+        cnt = int(item.get("count") or 0)
+        label = clean_label(item.get("label") or COLLEGE_LABELS[scope], 45)
+        rows.append([InlineKeyboardButton(
+            text=f"{icon} {label} ({cnt})",
+            callback_data=exam_college_cb(scope),
+        )])
+    rows.append([button("‹ الرجوع لموادي", "home")])
+    return _finish(rows, admin)
+
+
+def exam_years_keyboard(
+    years: list[int], college_scope: str, dept_id: int = 0, admin: bool = False,
+) -> InlineKeyboardMarkup:
+    rows = []
+    for yr in years:
+        y = int(yr)
+        if y in YEAR_LABELS:
+            rows.append([InlineKeyboardButton(
+                text=YEAR_LABELS[y],
+                callback_data=exam_years_cb(college_scope, dept_id, y),
+            )])
+    rows.append([button("‹ رجوع للكليات", "exam_colleges")])
+    rows.append([button("‹ الرجوع لموادي", "home")])
+    return _finish(rows, admin)
+
+
+def exam_types_keyboard(
+    exam_types: list[str], college_scope: str, stage: int,
+    dept_id: int = 0, course: int = 0, admin: bool = False,
+    has_other_colleges: bool = False,
+) -> InlineKeyboardMarkup:
+    rows = []
+    for et in exam_types:
+        key = str(et or "").lower()
+        if key not in EXAM_TYPE_LABELS:
+            continue
+        rows.append([InlineKeyboardButton(
+            text=EXAM_TYPE_LABELS[key],
+            callback_data=exam_list_cb(college_scope, dept_id, stage, key, 1),
+        )])
+    if has_other_colleges:
+        rows.append([button("🏛️ تصفّح ملخصات الكليات", "exam_colleges")])
+    if dept_id > 0 and course in COURSE_LABELS:
+        rows.append([button("‹ رجوع للمواد", "subjects", dept_id=dept_id, stage=stage, course=course)])
+    else:
+        rows.append([InlineKeyboardButton(text="‹ رجوع للمراحل", callback_data=exam_college_cb(college_scope))])
+    return _finish(rows, admin)
+
+
+def exam_summary_label(item: dict) -> str:
+    subj = clean_label(item.get("subject_name") or "مادة", 34)
+    branch = "عملي" if str(item.get("branch") or "").lower() == "lab" else "نظري"
+    title = clean_label(item.get("title") or "", 28)
+    file_count = int(item.get("file_count") or 0)
+    parts = [f"📝 {subj} ({branch})"]
+    if title and title != subj:
+        parts.append(title)
+    if file_count > 1:
+        parts.append(f"[{file_count} ملفات]")
+    return clean_label(" — ".join(parts), 64)
+
+
+def exam_summaries_keyboard(
+    summaries: list[dict], college_scope: str, dept_id: int, stage: int,
+    exam_type: str, page: int = 1, pages: int = 1, admin: bool = False,
+) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(
+        text=exam_summary_label(item),
+        callback_data=exam_get_cb(int(item["id"])),
+    )] for item in summaries]
+    if nav := _exam_pager(college_scope, dept_id, stage, exam_type, page, pages):
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(
+        text="‹ رجوع لأنواع الملخصات",
+        callback_data=exam_years_cb(college_scope, dept_id, stage),
+    )])
+    rows.append([button("‹ الرجوع لموادي", "home")])
     return _finish(rows, admin)
 
 

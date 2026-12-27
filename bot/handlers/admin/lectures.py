@@ -51,6 +51,8 @@ class EditLectureState(StatesGroup):
     entering_new_title = State()
     entering_custom_symbol = State()
     selecting_symbol_scope = State()
+    waiting_replacement_file = State()
+    choosing_replace_mode = State()
 
 
 async def _edit_all_lecture_captions(
@@ -286,6 +288,12 @@ def lecture_detail_keyboard(
                 text="🔢 تعديل الرقم",
                 callback_data=AdminNav(action="edit_num", lecture_id=lecture_id).pack(),
             ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔄 استبدال الملف",
+                callback_data=AdminNav(action="replace_lect", lecture_id=lecture_id).pack(),
+            )
         ],
         [
             InlineKeyboardButton(
@@ -1245,3 +1253,245 @@ async def msg_save_new_lecture_num(message: Message, state: FSMContext, bot: Bot
         reply_markup=success_kb,
         parse_mode="HTML",
     )
+
+
+# =====================================================================
+# DUAL-MODE LECTURE REPLACEMENT (from Lecture Detail Card)
+# =====================================================================
+def _lecture_replace_mode_keyboard(lecture_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔄 استبدال بنفس الرسالة (حفظ الرابط والترتيب)",
+                    callback_data=f"lrep:inplace:{lecture_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🗑 حذف وإعادة نشر برسالة جديدة",
+                    callback_data=f"lrep:repost:{lecture_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ إلغاء والعودة للبطاقة",
+                    callback_data=AdminNav(action="lect_detail", lecture_id=lecture_id).pack(),
+                )
+            ],
+        ]
+    )
+
+
+@router.callback_query(AdminNav.filter(F.action == "replace_lect"))
+async def cb_replace_lecture_prompt(callback: CallbackQuery, callback_data: AdminNav, state: FSMContext) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("ليس لديك صلاحيات المشرف.", show_alert=True)
+        return
+    await callback.answer()
+    lecture = await db.get_lecture_by_id(config.database_path, callback_data.lecture_id)
+    if not lecture:
+        await callback.answer("الملف غير متوفر.", show_alert=True)
+        return
+
+    await state.set_state(EditLectureState.waiting_replacement_file)
+    await state.update_data(replace_lecture_id=int(lecture["id"]))
+    cancel_kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="❌ إلغاء والعودة للبطاقة",
+                    callback_data=AdminNav(action="lect_detail", lecture_id=int(lecture["id"])).pack(),
+                )
+            ]
+        ]
+    )
+    if callback.message and isinstance(callback.message, Message):
+        await callback.message.edit_text(
+            f"🔄 <b>استبدال ملف #{lecture['item_number']} ({html.escape(str(lecture.get('subject_name') or ''))}):</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━\n"
+            "أرسل الآن الملف البديل الجديد (مستند، فيديو، صوت، أو صورة):",
+            reply_markup=cancel_kb,
+            parse_mode="HTML",
+        )
+
+
+@router.message(EditLectureState.waiting_replacement_file, F.document | F.video | F.audio | F.voice | F.photo)
+async def msg_receive_replacement_file(message: Message, state: FSMContext) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    data = await state.get_data()
+    lecture_id = int(data.get("replace_lecture_id") or 0)
+    if not lecture_id:
+        await state.clear()
+        return
+
+    new_file_id = ""
+    new_content_type = "document"
+    if message.document:
+        new_file_id = message.document.file_id
+        new_content_type = "document"
+    elif message.video:
+        new_file_id = message.video.file_id
+        new_content_type = "video"
+    elif message.audio:
+        new_file_id = message.audio.file_id
+        new_content_type = "audio"
+    elif message.voice:
+        new_file_id = message.voice.file_id
+        new_content_type = "voice"
+    elif message.photo:
+        new_file_id = message.photo[-1].file_id
+        new_content_type = "photo"
+
+    if not new_file_id:
+        await message.answer("⚠️ تعذر استخراج معرّف الملف، حاول مرة أخرى.")
+        return
+
+    await state.update_data(
+        replace_new_file_id=new_file_id,
+        replace_new_content_type=new_content_type,
+    )
+    await state.set_state(EditLectureState.choosing_replace_mode)
+    await message.answer(
+        f"✅ تم استلام الملف الجديد ({get_content_type_label(new_content_type)}).\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "اختر طريقة الاستبدال:",
+        reply_markup=_lecture_replace_mode_keyboard(lecture_id),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(EditLectureState.choosing_replace_mode, F.data.startswith("lrep:inplace:"))
+async def cb_lecture_replace_in_place(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("ليس لديك صلاحيات المشرف.", show_alert=True)
+        return
+    lecture_id = int(callback.data.split(":")[2])
+    data = await state.get_data()
+    new_file_id = str(data.get("replace_new_file_id") or "")
+    new_content_type = str(data.get("replace_new_content_type") or "document")
+    if not new_file_id:
+        await state.clear()
+        await callback.answer("انتهت جلسة الاستبدال، يرجى المحاولة من جديد.", show_alert=True)
+        return
+
+    await callback.answer("⏳ جاري الاستبدال بنفس الرسالة...")
+    res = await lecture_services.replace_lecture_in_place(
+        bot=bot,
+        db_path=config.database_path,
+        lecture_id=lecture_id,
+        new_file_id=new_file_id,
+        new_content_type=new_content_type,
+        admin_id=callback.from_user.id,
+        admin_name=callback.from_user.full_name,
+    )
+    if not res.success:
+        fallback_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🗑 حذف وإعادة نشر برسالة جديدة",
+                        callback_data=f"lrep:repost:{lecture_id}",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="❌ إلغاء والعودة للبطاقة",
+                        callback_data=AdminNav(action="lect_detail", lecture_id=lecture_id).pack(),
+                    )
+                ],
+            ]
+        )
+        if callback.message and isinstance(callback.message, Message):
+            await callback.message.edit_text(
+                f"⚠️ <b>تعذر الاستبدال في نفس الرسالة:</b>\n{html.escape(res.error_message or '')}\n\n"
+                "يمكنك المتابعة مباشرة بالزر أدناه:",
+                reply_markup=fallback_kb,
+                parse_mode="HTML",
+            )
+        return
+
+    await state.clear()
+    rows: list[list[InlineKeyboardButton]] = []
+    if res.post_url:
+        rows.append([InlineKeyboardButton(text="🔗 فتح المنشور في القناة", url=res.post_url)])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="📄 عرض بطاقة الملف",
+                callback_data=AdminNav(action="lect_detail", lecture_id=lecture_id).pack(),
+            )
+        ]
+    )
+    if callback.message and isinstance(callback.message, Message):
+        await callback.message.edit_text(
+            "✅ <b>تم استبدال الملف بنفس الرسالة بنجاح (مع حفظ الرابط والترتيب)!</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            parse_mode="HTML",
+        )
+
+
+@router.callback_query(EditLectureState.choosing_replace_mode, F.data.startswith("lrep:repost:"))
+async def cb_lecture_replace_repost(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("ليس لديك صلاحيات المشرف.", show_alert=True)
+        return
+    lecture_id = int(callback.data.split(":")[2])
+    data = await state.get_data()
+    new_file_id = str(data.get("replace_new_file_id") or "")
+    new_content_type = str(data.get("replace_new_content_type") or "document")
+    if not new_file_id:
+        await state.clear()
+        await callback.answer("انتهت جلسة الاستبدال، يرجى المحاولة من جديد.", show_alert=True)
+        return
+
+    await state.clear()
+    await callback.answer("⏳ جاري الحذف وإعادة النشر وتحديث الفهارس...")
+    res = await lecture_services.replace_lecture_delete_repost(
+        bot=bot,
+        db_path=config.database_path,
+        lecture_id=lecture_id,
+        new_file_id=new_file_id,
+        new_content_type=new_content_type,
+        admin_id=callback.from_user.id,
+        admin_name=callback.from_user.full_name,
+        is_silent=True,
+    )
+    if not res.success:
+        if callback.message and isinstance(callback.message, Message):
+            await callback.message.edit_text(
+                f"❌ <b>فشلت عملية إعادة النشر:</b> {html.escape(res.error_message or '')}",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text="📄 عرض بطاقة الملف",
+                                callback_data=AdminNav(action="lect_detail", lecture_id=lecture_id).pack(),
+                            )
+                        ]
+                    ]
+                ),
+                parse_mode="HTML",
+            )
+        return
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if res.post_url:
+        rows.append([InlineKeyboardButton(text="🔗 فتح المنشور الجديد في القناة", url=res.post_url)])
+    if res.subject_index_url:
+        rows.append([InlineKeyboardButton(text="📑 فتح فهرس المادة", url=res.subject_index_url)])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="📄 عرض بطاقة الملف",
+                callback_data=AdminNav(action="lect_detail", lecture_id=lecture_id).pack(),
+            )
+        ]
+    )
+    if callback.message and isinstance(callback.message, Message):
+        await callback.message.edit_text(
+            "✅ <b>تم حذف المنشور القديم وإعادة نشر الملف الجديد وتحديث الفهارس بنجاح!</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            parse_mode="HTML",
+        )

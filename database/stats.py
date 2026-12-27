@@ -24,6 +24,8 @@ __all__ = [
     "save_stage_index_message",
     "get_admin_preferences",
     "save_admin_preferences",
+    "get_admin_summary_scope",
+    "save_admin_summary_scope",
     "log_admin_action",
     "get_recent_admin_actions",
     "log_bot_activity",
@@ -51,10 +53,30 @@ async def _ensure_all_tables(conn, db_path: str | None = None) -> None:
                 department_id INTEGER DEFAULT 0,
                 selected_stages TEXT DEFAULT '',
                 current_course INTEGER DEFAULT 0,
+                last_college_scope TEXT NOT NULL DEFAULT '',
+                last_summary_dept_id INTEGER NOT NULL DEFAULT 0,
+                last_summary_year INTEGER NOT NULL DEFAULT 0,
+                last_summary_course INTEGER NOT NULL DEFAULT 0,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             """
         )
+        async with conn.execute("PRAGMA table_info(admin_preferences);") as cur:
+            ap_rows = await cur.fetchall()
+            ap_cols = {r[1] if isinstance(r, tuple) else r["name"] for r in ap_rows}
+            for col_name, col_def in (
+                ("last_college_scope", "TEXT NOT NULL DEFAULT ''"),
+                ("last_summary_dept_id", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_summary_year", "INTEGER NOT NULL DEFAULT 0"),
+                ("last_summary_course", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in ap_cols:
+                    try:
+                        await conn.execute(
+                            f"ALTER TABLE admin_preferences ADD COLUMN {col_name} {col_def};"
+                        )
+                    except Exception:
+                        pass
         await conn.execute(
             """
             CREATE TABLE IF NOT EXISTS admin_actions (
@@ -317,6 +339,73 @@ async def save_admin_preferences(
                 updated_at = CURRENT_TIMESTAMP;
             """,
             (admin_id, department_id, stages_str, current_course),
+        )
+        await conn.commit()
+
+
+async def get_admin_summary_scope(db_path: str, admin_id: int) -> dict:
+    async with get_db(db_path) as conn:
+        await _ensure_all_tables(conn, db_path)
+        async with conn.execute(
+            """
+            SELECT last_college_scope, last_summary_dept_id, last_summary_year, last_summary_course
+            FROM admin_preferences
+            WHERE admin_id = ?;
+            """,
+            (int(admin_id),),
+        ) as cur:
+            row = await cur.fetchone()
+            if row:
+                return {
+                    "college_scope": str(row["last_college_scope"] or "").strip(),
+                    "department_id": int(row["last_summary_dept_id"] or 0),
+                    "academic_year": int(row["last_summary_year"] or 0),
+                    "course": int(row["last_summary_course"] or 0),
+                }
+    return {
+        "college_scope": "",
+        "department_id": 0,
+        "academic_year": 0,
+        "course": 0,
+    }
+
+
+async def save_admin_summary_scope(
+    db_path: str,
+    admin_id: int,
+    college_scope: str,
+    department_id: int,
+    academic_year: int,
+    course: int,
+) -> None:
+    clean_scope = str(college_scope or "").strip().lower()
+    async with get_db(db_path) as conn:
+        await _ensure_all_tables(conn, db_path)
+        await conn.execute(
+            """
+            INSERT INTO admin_preferences (
+                admin_id,
+                last_college_scope,
+                last_summary_dept_id,
+                last_summary_year,
+                last_summary_course,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(admin_id) DO UPDATE SET
+                last_college_scope = excluded.last_college_scope,
+                last_summary_dept_id = excluded.last_summary_dept_id,
+                last_summary_year = excluded.last_summary_year,
+                last_summary_course = excluded.last_summary_course,
+                updated_at = CURRENT_TIMESTAMP;
+            """,
+            (
+                int(admin_id),
+                clean_scope,
+                int(department_id or 0),
+                int(academic_year or 0),
+                int(course or 0),
+            ),
         )
         await conn.commit()
 
