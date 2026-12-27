@@ -831,6 +831,172 @@ class TestExamSummariesAndReplace(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(int(after_m2["message_id"]), int(res_repost.message_id))
         self.assertEqual(after_m2["post_url"], res_repost.post_url)
 
+    async def test_6_manual_bundle_creation_no_collision_and_accurate_preview(self) -> None:
+        from aiogram.fsm.context import FSMContext
+        from aiogram.fsm.storage.base import StorageKey
+        from aiogram.fsm.storage.memory import MemoryStorage
+
+        from bot.handlers.admin import exam_hub as admin_eh
+        from bot.keyboards.exam_hub import ExamHubNav, _callback
+        from bot.states.exam_hub_states import ExamHubStates
+
+        await hub_db.init_exam_hub_schema(self.tmp_db, force=True)
+
+        # Verify _parse_eh unpacks all 9 ExamHubNav fields accurately (no off-by-one!)
+        parsed = admin_eh._parse_eh(
+            ExamHubNav(action="new_exam", exam_type="final", subject_id=42, page=3).pack()
+        )
+        self.assertEqual(parsed["action"], "new_exam")
+        self.assertEqual(parsed["exam_type"], "final")
+        self.assertEqual(parsed["subject_id"], 42)
+        self.assertEqual(parsed["page"], 3)
+
+        # Confirm initial live DB snapshot has ONLY mid bundles (id=4 ai, id=5 excellence)
+        initial_bundles = await hub_db.list_bundles(self.tmp_db, active_only=True)
+        self.assertEqual({int(b["id"]) for b in initial_bundles}, {4, 5})
+        self.assertTrue(all(b["exam_type"] == "mid" for b in initial_bundles))
+
+        storage = MemoryStorage()
+        state = FSMContext(storage=storage, key=StorageKey(bot_id=123456, chat_id=1001, user_id=1001))
+        bot = _make_mock_bot()
+
+        def _make_callback(data: str) -> SimpleNamespace:
+            cb_msg = SimpleNamespace(
+                chat=SimpleNamespace(id=1001, type="private"),
+                edit_text=AsyncMock(),
+                answer=AsyncMock(),
+            )
+            return SimpleNamespace(
+                data=data,
+                from_user=SimpleNamespace(id=1001, full_name="Admin Test", username="admintest"),
+                message=cb_msg,
+                answer=AsyncMock(),
+            )
+
+        def _last_rendered_text(cb: SimpleNamespace) -> str:
+            if cb.message.edit_text.call_args:
+                return str(cb.message.edit_text.call_args.args[0])
+            if cb.message.answer.call_args:
+                return str(cb.message.answer.call_args.args[0])
+            return ""
+
+        with patch.object(config, "database_path", self.tmp_db), patch.object(
+            admin_eh, "is_admin", return_value=True
+        ):
+            # 1) Create NEW (ai, year=2, course=1, final) through manual handler flow
+            cb_col = _make_callback("eh_col:ai")
+            await admin_eh.choose_college_for_bundle(cb_col, state)
+
+            cb_et = _make_callback(_callback("new_exam", exam_type="final"))
+            await admin_eh.handle_all_eh_nav_callbacks(cb_et, state, bot)
+            et_text = _last_rendered_text(cb_et)
+            self.assertIn("الفاينل", et_text)
+            self.assertNotIn("المد", et_text)
+
+            cb_yr = _make_callback(_callback("new_year", year=2, exam_type="final"))
+            await admin_eh.handle_all_eh_nav_callbacks(cb_yr, state, bot)
+
+            # Even if FSM had stale exam_type="mid", explicit callback exam_type="final" wins!
+            await state.update_data(exam_type="mid")
+            cb_crs = _make_callback(_callback("new_course", year=2, course=1, exam_type="final"))
+            await admin_eh.handle_all_eh_nav_callbacks(cb_crs, state, bot)
+            cb_crs_ans = str(cb_crs.answer.call_args.args[0]) if cb_crs.answer.call_args and cb_crs.answer.call_args.args else ""
+            self.assertNotIn("موجودة بالفعل", cb_crs_ans)
+            self.assertEqual(await state.get_state(), ExamHubStates.waiting_schedule_image.state)
+
+            cb_create = _make_callback("eh_create_nophoto")
+            await admin_eh.create_bundle_without_photo(cb_create, state)
+            ai_final = await hub_db.get_active_bundle_by_college(self.tmp_db, "ai", 2, 1, "final")
+            self.assertIsNotNone(ai_final)
+            new_ai_final_id = int(ai_final["id"])
+            self.assertNotIn(new_ai_final_id, {4, 5})
+            self.assertEqual(ai_final["scope_mode"], "ai")
+            self.assertEqual(int(ai_final["academic_year"]), 2)
+            self.assertEqual(int(ai_final["course"]), 1)
+            self.assertEqual(ai_final["exam_type"], "final")
+            self.assertEqual(int(ai_final["is_active"]), 1)
+
+            # Existing mid bundles must remain active and intact
+            b4 = await hub_db.get_bundle(self.tmp_db, 4)
+            b5 = await hub_db.get_bundle(self.tmp_db, 5)
+            self.assertEqual((b4["exam_type"], int(b4["is_active"])), ("mid", 1))
+            self.assertEqual((b5["exam_type"], int(b5["is_active"])), ("mid", 1))
+
+            # Preview the newly created AI Final bundle
+            cb_prev_ai = _make_callback(_callback("preview", bundle_id=new_ai_final_id))
+            await admin_eh.handle_all_eh_nav_callbacks(cb_prev_ai, state, bot)
+            prev_ai_text = _last_rendered_text(cb_prev_ai)
+            self.assertIn("الفاينل", prev_ai_text)
+            self.assertIn("كلية الذكاء الاصطناعي", prev_ai_text)
+            self.assertIn("المرحلة الثانية", prev_ai_text)
+            self.assertNotIn("المد", prev_ai_text)
+            self.assertNotIn("المرحلة الأولى", prev_ai_text)
+
+            # 2) Create NEW (excellence, year=2, course=1, final) through manual handler flow
+            cb_col_ex = _make_callback("eh_col:excellence")
+            await admin_eh.choose_college_for_bundle(cb_col_ex, state)
+            cb_et_ex = _make_callback(_callback("new_exam", exam_type="final"))
+            await admin_eh.handle_all_eh_nav_callbacks(cb_et_ex, state, bot)
+            cb_yr_ex = _make_callback(_callback("new_year", year=2, exam_type="final"))
+            await admin_eh.handle_all_eh_nav_callbacks(cb_yr_ex, state, bot)
+            cb_crs_ex = _make_callback(_callback("new_course", year=2, course=1, exam_type="final"))
+            await admin_eh.handle_all_eh_nav_callbacks(cb_crs_ex, state, bot)
+            cb_crs_ex_ans = str(cb_crs_ex.answer.call_args.args[0]) if cb_crs_ex.answer.call_args and cb_crs_ex.answer.call_args.args else ""
+            self.assertNotIn("موجودة بالفعل", cb_crs_ex_ans)
+            self.assertEqual(await state.get_state(), ExamHubStates.waiting_schedule_image.state)
+
+            cb_create_ex = _make_callback("eh_create_nophoto")
+            await admin_eh.create_bundle_without_photo(cb_create_ex, state)
+            ex_final = await hub_db.get_active_bundle_by_college(self.tmp_db, "excellence", 2, 1, "final")
+            self.assertIsNotNone(ex_final)
+            new_ex_final_id = int(ex_final["id"])
+            self.assertNotIn(new_ex_final_id, {4, 5, new_ai_final_id})
+
+            cb_prev_ex = _make_callback(_callback("preview", bundle_id=new_ex_final_id))
+            await admin_eh.handle_all_eh_nav_callbacks(cb_prev_ex, state, bot)
+            prev_ex_text = _last_rendered_text(cb_prev_ex)
+            self.assertIn("الفاينل", prev_ex_text)
+            self.assertIn("كلية التميز", prev_ex_text)
+            self.assertIn("المرحلة الثانية", prev_ex_text)
+            self.assertNotIn("المد", prev_ex_text)
+
+            # 3) True duplicate collision: (ai, year=2, course=1, mid) matches id=4
+            cb_dup_col = _make_callback("eh_col:ai")
+            await admin_eh.choose_college_for_bundle(cb_dup_col, state)
+            cb_dup_et = _make_callback(_callback("new_exam", exam_type="mid"))
+            await admin_eh.handle_all_eh_nav_callbacks(cb_dup_et, state, bot)
+            cb_dup_yr = _make_callback(_callback("new_year", year=2, exam_type="mid"))
+            await admin_eh.handle_all_eh_nav_callbacks(cb_dup_yr, state, bot)
+            cb_dup_crs = _make_callback(_callback("new_course", year=2, course=1, exam_type="mid"))
+            await admin_eh.handle_all_eh_nav_callbacks(cb_dup_crs, state, bot)
+            dup_ans = str(cb_dup_crs.answer.call_args.args[0]) if cb_dup_crs.answer.call_args and cb_dup_crs.answer.call_args.args else ""
+            self.assertIn("موجودة بالفعل", dup_ans)
+            dup_markup = cb_dup_crs.message.edit_text.call_args.kwargs.get("reply_markup")
+            preview_cbs = [
+                btn.callback_data
+                for row in dup_markup.inline_keyboard
+                for btn in row
+                if btn.callback_data and ":preview:" in btn.callback_data
+            ]
+            self.assertEqual(len(preview_cbs), 1)
+            self.assertEqual(admin_eh._parse_eh(preview_cbs[0])["bundle_id"], 4)
+
+            cb_prev_dup = _make_callback(preview_cbs[0])
+            await admin_eh.handle_all_eh_nav_callbacks(cb_prev_dup, state, bot)
+            prev_dup_text = _last_rendered_text(cb_prev_dup)
+            self.assertIn("المد", prev_dup_text)
+            self.assertIn("كلية الذكاء الاصطناعي", prev_dup_text)
+            self.assertIn("المرحلة الثانية", prev_dup_text)
+
+        # 4) Verify DB layer coexistence for mid/final/quiz/review under same (college, year, course)
+        ai_mid_db = await hub_db.get_or_create_bundle(self.tmp_db, "ai", 2, 1, "mid")
+        ai_final_db = await hub_db.get_or_create_bundle(self.tmp_db, "ai", 2, 1, "final")
+        ai_quiz_db = await hub_db.get_or_create_bundle(self.tmp_db, "ai", 2, 1, "quiz")
+        ai_review_db = await hub_db.get_or_create_bundle(self.tmp_db, "ai", 2, 1, "review")
+        self.assertEqual(int(ai_mid_db["id"]), 4)
+        self.assertEqual(int(ai_final_db["id"]), new_ai_final_id)
+        self.assertEqual(len({ai_mid_db["id"], ai_final_db["id"], ai_quiz_db["id"], ai_review_db["id"]}), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

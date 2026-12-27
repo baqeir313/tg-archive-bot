@@ -181,23 +181,40 @@ def _extract_media(message: Message) -> tuple[str, str]:
 
 
 def _parse_eh(data: str) -> dict:
-    parts = (data or "").split(":")
+    raw = str(data or "")
+    try:
+        unpacked = ExamHubNav.unpack(raw)
+        exam_raw = str(unpacked.exam_type or "").strip().lower()
+        return {
+            "action": str(unpacked.action or ""),
+            "bundle_id": int(unpacked.bundle_id or 0),
+            "dept_id": int(unpacked.dept_id or 0),
+            "year": int(unpacked.year or 0),
+            "course": int(unpacked.course or 0),
+            "subject_id": int(unpacked.subject_id or 0),
+            "exam_type": exam_raw if exam_raw in hub_db.EXAM_TYPES else "",
+            "page": int(unpacked.page or 0),
+        }
+    except Exception:
+        pass
+
+    parts = raw.split(":")
 
     def _int(idx: int) -> int:
         if len(parts) > idx and parts[idx].lstrip("-").isdigit():
             return int(parts[idx])
         return 0
 
-    exam_t = parts[6] if len(parts) > 6 and parts[6] not in ("", "x", "0") else "mid"
+    exam_raw = str(parts[7] if len(parts) > 7 else "").strip().lower()
     return {
         "action": parts[1] if len(parts) > 1 else "",
         "bundle_id": _int(2),
         "dept_id": _int(3),
         "year": _int(4),
         "course": _int(5),
-        "subject_id": _int(6) if len(parts) <= 6 else _int(5),
-        "exam_type": exam_t,
-        "page": _int(7),
+        "subject_id": _int(6),
+        "exam_type": exam_raw if exam_raw in hub_db.EXAM_TYPES else "",
+        "page": _int(8),
     }
 
 
@@ -1496,29 +1513,36 @@ async def handle_all_eh_nav_callbacks(callback: CallbackQuery, state: FSMContext
     if action == "new_exam":
         data = await state.get_data()
         scope_mode = str(data.get("scope_mode") or "excellence")
-        await state.update_data(exam_type=exam_type)
+        chosen_exam = exam_type if exam_type in hub_db.EXAM_TYPES else "mid"
+        await state.update_data(exam_type=chosen_exam)
         await callback.answer()
         await _show(
             callback,
-            f"• <b>{hub_service.college_label(scope_mode)} — {hub_service.short_exam_label(exam_type)}</b>\n\n3️⃣ اختر المرحلة الدراسية:",
-            years_keyboard([1, 2, 3, 4], action="new_year", exam_type=exam_type),
+            f"• <b>{hub_service.college_label(scope_mode)} — {hub_service.short_exam_label(chosen_exam)}</b>\n\n3️⃣ اختر المرحلة الدراسية:",
+            years_keyboard([1, 2, 3, 4], action="new_year", exam_type=chosen_exam),
         )
         return
 
     if action == "new_year":
-        await state.update_data(academic_year=year, exam_type=exam_type)
+        data = await state.get_data()
+        chosen_exam = exam_type if exam_type in hub_db.EXAM_TYPES else str(data.get("exam_type") or "mid")
+        if chosen_exam not in hub_db.EXAM_TYPES:
+            chosen_exam = "mid"
+        await state.update_data(academic_year=year, exam_type=chosen_exam)
         await callback.answer()
         await _show(
             callback,
             f"• <b>{hub_service.year_label(year)}</b>\n\n4️⃣ اختر الكورس الدراسي:",
-            courses_keyboard([1, 2], action="new_course", year=year, exam_type=exam_type),
+            courses_keyboard([1, 2], action="new_course", year=year, exam_type=chosen_exam),
         )
         return
 
     if action == "new_course":
         data = await state.get_data()
         scope_mode = str(data.get("scope_mode") or "excellence")
-        saved_exam = str(data.get("exam_type") or exam_type or "mid")
+        saved_exam = exam_type if exam_type in hub_db.EXAM_TYPES else str(data.get("exam_type") or "mid")
+        if saved_exam not in hub_db.EXAM_TYPES:
+            saved_exam = "mid"
         existing = await hub_db.get_active_bundle_by_college(
             config.database_path, scope_mode, year, course, saved_exam
         )
