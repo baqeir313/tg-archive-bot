@@ -1,15 +1,19 @@
+import asyncio
 import logging
 from typing import Any, Dict, List, Optional
 
 try:
-    from .connections import get_db
+    from .connections import get_db, schema_cache_key
 except ImportError:
     try:
-        from database.connections import get_db
+        from database.connections import get_db, schema_cache_key
     except ImportError:
         from database.db import get_db
+        schema_cache_key = lambda _p: None
 
 logger = logging.getLogger(__name__)
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 
 __all__ = [
     "ensure_conflicts_table",
@@ -66,94 +70,107 @@ def _normalize_conflict_row(row: Any) -> Dict[str, Any]:
     return d
 
 
-async def ensure_conflicts_table(db_path: str) -> None:
+async def ensure_conflicts_table(db_path: str, *, force: bool = False) -> None:
     """
     إنشاء وتحديث جدول التعارضات والتأكد التلقائي من توافق كافة الأعمدة
     بين واجهات لوحة التحكم ومحرك import_engine لمنع أخطاء OperationalError.
     """
-    async with get_db(db_path) as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS import_conflicts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id TEXT NOT NULL DEFAULT 'legacy_job',
-                admin_id INTEGER NOT NULL DEFAULT 0,
-                department_id INTEGER NOT NULL DEFAULT 0,
-                academic_year INTEGER NOT NULL DEFAULT 1,
-                course INTEGER NOT NULL DEFAULT 1,
-                subject_name TEXT NOT NULL DEFAULT '',
-                subject_id INTEGER NOT NULL DEFAULT 0,
-                content_kind TEXT NOT NULL DEFAULT 'lecture',
-                lecture_number INTEGER NOT NULL DEFAULT 1,
-                item_number INTEGER NOT NULL DEFAULT 1,
-                proposed_number INTEGER DEFAULT 0,
-                old_post_url TEXT NOT NULL DEFAULT '',
-                existing_url TEXT NOT NULL DEFAULT '',
-                new_post_url TEXT NOT NULL DEFAULT '',
-                candidate_url TEXT NOT NULL DEFAULT '',
-                title TEXT DEFAULT '',
-                candidate_title TEXT DEFAULT '',
-                candidate_file_id TEXT DEFAULT '',
-                candidate_file_unique_id TEXT DEFAULT '',
-                candidate_channel_id TEXT DEFAULT '',
-                candidate_message_id INTEGER DEFAULT 0,
-                existing_lecture_id INTEGER DEFAULT 0,
-                existing_title TEXT DEFAULT '',
-                existing_message_id INTEGER DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'pending',
-                resolution_action TEXT DEFAULT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                resolved_at TIMESTAMP DEFAULT NULL
-            );
-            """
-        )
+    cache_key = schema_cache_key(db_path)
+    if not force and cache_key is not None and cache_key in _ready:
+        return
 
-        # فحص وترقية الأعمدة ديناميكياً لأي قاعدة بيانات قديمة
-        async with conn.execute("PRAGMA table_info(import_conflicts);") as cur:
-            rows = await cur.fetchall()
-            existing_cols = {r[1] if isinstance(r, tuple) else r["name"] for r in rows}
+    async with _schema_lock:
+        cache_key = schema_cache_key(db_path)
+        if not force and cache_key is not None and cache_key in _ready:
+            return
 
-        schema_extensions = {
-            "job_id": "TEXT NOT NULL DEFAULT 'legacy_job'",
-            "department_id": "INTEGER NOT NULL DEFAULT 0",
-            "academic_year": "INTEGER NOT NULL DEFAULT 1",
-            "course": "INTEGER NOT NULL DEFAULT 1",
-            "subject_name": "TEXT NOT NULL DEFAULT ''",
-            "item_number": "INTEGER NOT NULL DEFAULT 1",
-            "lecture_number": "INTEGER NOT NULL DEFAULT 1",
-            "proposed_number": "INTEGER DEFAULT 0",
-            "existing_url": "TEXT NOT NULL DEFAULT ''",
-            "candidate_url": "TEXT NOT NULL DEFAULT ''",
-            "old_post_url": "TEXT NOT NULL DEFAULT ''",
-            "new_post_url": "TEXT NOT NULL DEFAULT ''",
-            "title": "TEXT DEFAULT ''",
-            "candidate_title": "TEXT DEFAULT ''",
-            "candidate_file_id": "TEXT DEFAULT ''",
-            "candidate_file_unique_id": "TEXT DEFAULT ''",
-            "candidate_channel_id": "TEXT DEFAULT ''",
-            "candidate_message_id": "INTEGER DEFAULT 0",
-            "existing_lecture_id": "INTEGER DEFAULT 0",
-            "existing_title": "TEXT DEFAULT ''",
-            "existing_message_id": "INTEGER DEFAULT 0",
-            "content_kind": "TEXT NOT NULL DEFAULT 'lecture'",
-            "resolution_action": "TEXT DEFAULT NULL",
-            "resolved_at": "TIMESTAMP DEFAULT NULL",
-        }
+        async with get_db(db_path) as conn:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS import_conflicts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL DEFAULT 'legacy_job',
+                    admin_id INTEGER NOT NULL DEFAULT 0,
+                    department_id INTEGER NOT NULL DEFAULT 0,
+                    academic_year INTEGER NOT NULL DEFAULT 1,
+                    course INTEGER NOT NULL DEFAULT 1,
+                    subject_name TEXT NOT NULL DEFAULT '',
+                    subject_id INTEGER NOT NULL DEFAULT 0,
+                    content_kind TEXT NOT NULL DEFAULT 'lecture',
+                    lecture_number INTEGER NOT NULL DEFAULT 1,
+                    item_number INTEGER NOT NULL DEFAULT 1,
+                    proposed_number INTEGER DEFAULT 0,
+                    old_post_url TEXT NOT NULL DEFAULT '',
+                    existing_url TEXT NOT NULL DEFAULT '',
+                    new_post_url TEXT NOT NULL DEFAULT '',
+                    candidate_url TEXT NOT NULL DEFAULT '',
+                    title TEXT DEFAULT '',
+                    candidate_title TEXT DEFAULT '',
+                    candidate_file_id TEXT DEFAULT '',
+                    candidate_file_unique_id TEXT DEFAULT '',
+                    candidate_channel_id TEXT DEFAULT '',
+                    candidate_message_id INTEGER DEFAULT 0,
+                    existing_lecture_id INTEGER DEFAULT 0,
+                    existing_title TEXT DEFAULT '',
+                    existing_message_id INTEGER DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    resolution_action TEXT DEFAULT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    resolved_at TIMESTAMP DEFAULT NULL
+                );
+                """
+            )
 
-        for col, col_def in schema_extensions.items():
-            if col not in existing_cols:
-                try:
-                    await conn.execute(f"ALTER TABLE import_conflicts ADD COLUMN {col} {col_def};")
-                except Exception:
-                    pass
+            # فحص وترقية الأعمدة ديناميكياً لأي قاعدة بيانات قديمة
+            async with conn.execute("PRAGMA table_info(import_conflicts);") as cur:
+                rows = await cur.fetchall()
+                existing_cols = {r[1] if isinstance(r, tuple) else r["name"] for r in rows}
 
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_import_conflicts_pending ON import_conflicts(admin_id, status);"
-        )
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_import_conflicts_subj ON import_conflicts(subject_id, status);"
-        )
-        await conn.commit()
+            schema_extensions = {
+                "job_id": "TEXT NOT NULL DEFAULT 'legacy_job'",
+                "department_id": "INTEGER NOT NULL DEFAULT 0",
+                "academic_year": "INTEGER NOT NULL DEFAULT 1",
+                "course": "INTEGER NOT NULL DEFAULT 1",
+                "subject_name": "TEXT NOT NULL DEFAULT ''",
+                "item_number": "INTEGER NOT NULL DEFAULT 1",
+                "lecture_number": "INTEGER NOT NULL DEFAULT 1",
+                "proposed_number": "INTEGER DEFAULT 0",
+                "existing_url": "TEXT NOT NULL DEFAULT ''",
+                "candidate_url": "TEXT NOT NULL DEFAULT ''",
+                "old_post_url": "TEXT NOT NULL DEFAULT ''",
+                "new_post_url": "TEXT NOT NULL DEFAULT ''",
+                "title": "TEXT DEFAULT ''",
+                "candidate_title": "TEXT DEFAULT ''",
+                "candidate_file_id": "TEXT DEFAULT ''",
+                "candidate_file_unique_id": "TEXT DEFAULT ''",
+                "candidate_channel_id": "TEXT DEFAULT ''",
+                "candidate_message_id": "INTEGER DEFAULT 0",
+                "existing_lecture_id": "INTEGER DEFAULT 0",
+                "existing_title": "TEXT DEFAULT ''",
+                "existing_message_id": "INTEGER DEFAULT 0",
+                "content_kind": "TEXT NOT NULL DEFAULT 'lecture'",
+                "resolution_action": "TEXT DEFAULT NULL",
+                "resolved_at": "TIMESTAMP DEFAULT NULL",
+            }
+
+            for col, col_def in schema_extensions.items():
+                if col not in existing_cols:
+                    try:
+                        await conn.execute(f"ALTER TABLE import_conflicts ADD COLUMN {col} {col_def};")
+                    except Exception:
+                        pass
+
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_import_conflicts_pending ON import_conflicts(admin_id, status);"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_import_conflicts_subj ON import_conflicts(subject_id, status);"
+            )
+            await conn.commit()
+
+        final_key = schema_cache_key(db_path)
+        if final_key is not None:
+            _ready.add(final_key)
 
 
 async def add_conflict(

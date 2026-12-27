@@ -22,11 +22,8 @@ except ImportError:
     try:
         from .import_conflicts import ensure_conflicts_table
     except ImportError:
-        try:
-            from import_conflicts import ensure_conflicts_table
-        except ImportError:
-            async def ensure_conflicts_table() -> None:
-                pass
+        async def ensure_conflicts_table() -> None:
+            pass
 
 logger = logging.getLogger(__name__)
 

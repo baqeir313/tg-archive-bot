@@ -1,15 +1,19 @@
+import asyncio
 import logging
 import re
 from typing import Any, Dict, List, Optional
 try:
-    from .connections import get_db
+    from .connections import get_db, schema_cache_key
 except ImportError:
     try:
-        from database.connections import get_db
+        from database.connections import get_db, schema_cache_key
     except ImportError:
         from database.db import get_db
+        schema_cache_key = lambda _p: None
 
 logger = logging.getLogger(__name__)
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 DEFAULT_TEMPLATE: dict[str, str] = {
     'separator': '─────────────────────────',
     'button_text': 'فتح',
@@ -51,44 +55,57 @@ def _clean_symbol(val: Optional[str]) -> str:
         return ''
     return cleaned
 
-async def ensure_templates_table(db_path: str) -> None:
-    async with get_db(db_path) as conn:
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS format_templates (
-                target_type TEXT NOT NULL DEFAULT 'global',
-                target_id INTEGER NOT NULL DEFAULT 0,
-                separator TEXT NOT NULL DEFAULT '─────────────────────────',
-                button_text TEXT NOT NULL DEFAULT 'فتح',
-                link_style TEXT NOT NULL DEFAULT 'hyperlink',
-                symbol TEXT NOT NULL DEFAULT '',
-                symbol_position TEXT NOT NULL DEFAULT 'item',
-                header_text TEXT NOT NULL DEFAULT '',
-                text_style TEXT NOT NULL DEFAULT 'normal',
-                caption_template TEXT NOT NULL DEFAULT '',
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (target_type, target_id)
-            );
-        """)
-        async with conn.execute('PRAGMA table_info(format_templates);') as cur:
-            rows = await cur.fetchall()
-            cols = [r[1] if isinstance(r, tuple) else r['name'] for r in rows]
-        if 'text_style' not in cols:
-            try:
-                await conn.execute("ALTER TABLE format_templates ADD COLUMN text_style TEXT NOT NULL DEFAULT 'normal';")
-            except Exception:
-                pass
-        if 'caption_template' not in cols:
-            try:
-                await conn.execute("ALTER TABLE format_templates ADD COLUMN caption_template TEXT NOT NULL DEFAULT '';")
-            except Exception:
-                pass
-        await conn.execute("""
-            INSERT OR IGNORE INTO format_templates (
-                target_type, target_id, separator, button_text, 
-                link_style, symbol, symbol_position, header_text, text_style, caption_template
-            ) VALUES ('global', 0, '─────────────────────────', 'فتح', 'hyperlink', '', 'item', '', 'normal', '');
-        """)
-        await conn.commit()
+async def ensure_templates_table(db_path: str, *, force: bool = False) -> None:
+    cache_key = schema_cache_key(db_path)
+    if not force and cache_key is not None and cache_key in _ready:
+        return
+
+    async with _schema_lock:
+        cache_key = schema_cache_key(db_path)
+        if not force and cache_key is not None and cache_key in _ready:
+            return
+
+        async with get_db(db_path) as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS format_templates (
+                    target_type TEXT NOT NULL DEFAULT 'global',
+                    target_id INTEGER NOT NULL DEFAULT 0,
+                    separator TEXT NOT NULL DEFAULT '─────────────────────────',
+                    button_text TEXT NOT NULL DEFAULT 'فتح',
+                    link_style TEXT NOT NULL DEFAULT 'hyperlink',
+                    symbol TEXT NOT NULL DEFAULT '',
+                    symbol_position TEXT NOT NULL DEFAULT 'item',
+                    header_text TEXT NOT NULL DEFAULT '',
+                    text_style TEXT NOT NULL DEFAULT 'normal',
+                    caption_template TEXT NOT NULL DEFAULT '',
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (target_type, target_id)
+                );
+            """)
+            async with conn.execute('PRAGMA table_info(format_templates);') as cur:
+                rows = await cur.fetchall()
+                cols = [r[1] if isinstance(r, tuple) else r['name'] for r in rows]
+            if 'text_style' not in cols:
+                try:
+                    await conn.execute("ALTER TABLE format_templates ADD COLUMN text_style TEXT NOT NULL DEFAULT 'normal';")
+                except Exception:
+                    pass
+            if 'caption_template' not in cols:
+                try:
+                    await conn.execute("ALTER TABLE format_templates ADD COLUMN caption_template TEXT NOT NULL DEFAULT '';")
+                except Exception:
+                    pass
+            await conn.execute("""
+                INSERT OR IGNORE INTO format_templates (
+                    target_type, target_id, separator, button_text,
+                    link_style, symbol, symbol_position, header_text, text_style, caption_template
+                ) VALUES ('global', 0, '─────────────────────────', 'فتح', 'hyperlink', '', 'item', '', 'normal', '');
+            """)
+            await conn.commit()
+
+        final_key = schema_cache_key(db_path)
+        if final_key is not None:
+            _ready.add(final_key)
 
 ensure_templates_tables = ensure_templates_table
 

@@ -1,10 +1,14 @@
+import asyncio
 from typing import Any
-from datetime import datetime
 
 try:
-    from database.connections import get_db
+    from database.connections import get_db, schema_cache_key
 except ImportError:
     from database.db import get_db
+    schema_cache_key = lambda _p: None
+
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 
 __all__ = [
     "ensure_publications_tables",
@@ -21,52 +25,36 @@ __all__ = [
 ]
 
 
-async def ensure_publications_tables(db_path: str) -> None:
-    async with get_db(db_path) as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS lectures (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                subject_id INTEGER NOT NULL,
-                content_kind TEXT NOT NULL DEFAULT 'lecture',
-                item_number INTEGER NOT NULL DEFAULT 1,
-                title TEXT DEFAULT '',
-                file_id TEXT NOT NULL,
-                file_unique_id TEXT DEFAULT '',
-                file_name TEXT DEFAULT '',
-                file_size INTEGER DEFAULT 0,
-                mime_type TEXT DEFAULT '',
-                channel_id TEXT DEFAULT '',
-                message_id INTEGER DEFAULT 0,
-                post_url TEXT DEFAULT '',
-                custom_symbol TEXT DEFAULT '',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
-            );
-            """
-        )
-        await conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_lectures_subj_kind_num 
-            ON lectures (subject_id, content_kind, item_number);
-            """
-        )
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS publications_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                lecture_id INTEGER,
-                admin_id INTEGER NOT NULL,
-                admin_name TEXT DEFAULT '',
-                action_type TEXT NOT NULL,
-                channel_id TEXT DEFAULT '',
-                message_id INTEGER DEFAULT 0,
-                published_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            """
-        )
-        await conn.commit()
+async def ensure_publications_tables(db_path: str, *, force: bool = False) -> None:
+    cache_key = schema_cache_key(db_path)
+    if not force and cache_key is not None and cache_key in _ready:
+        return
+
+    async with _schema_lock:
+        cache_key = schema_cache_key(db_path)
+        if not force and cache_key is not None and cache_key in _ready:
+            return
+
+        async with get_db(db_path) as conn:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS publications_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    lecture_id INTEGER,
+                    admin_id INTEGER NOT NULL,
+                    admin_name TEXT DEFAULT '',
+                    action_type TEXT NOT NULL,
+                    channel_id TEXT DEFAULT '',
+                    message_id INTEGER DEFAULT 0,
+                    published_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            await conn.commit()
+
+        final_key = schema_cache_key(db_path)
+        if final_key is not None:
+            _ready.add(final_key)
 
 
 async def get_next_item_number(db_path: str, subject_id: int, content_kind: str = "lecture") -> int:

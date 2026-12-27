@@ -615,3 +615,38 @@ async def cb_clear_conflicts_do(callback: CallbackQuery) -> None:
     await clear_admin_conflicts(config.database_path, user.id)
     await callback.answer("تم تفريغ طابور التعارضات بنجاح.")
     await cb_conflicts_hub(callback)
+
+
+@router.callback_query(F.data == "cres_exit")
+async def cb_conflict_resolution_exit(callback: CallbackQuery) -> None:
+    user = callback.from_user
+    if not user or not is_admin(user.id):
+        await callback.answer("ليس لديك صلاحيات المشرف.", show_alert=True)
+        return
+
+    await callback.answer("تم إغلاق نافذة فض التعارضات.")
+    text = (
+        "⏸️ <b>تم تأجيل فض التعارضات بنجاح.</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "يمكنك العودة لاستكمال حل التعارضات المتبقية في أي وقت من لوحة التحكم."
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="‹ رجوع للوحة التحكم",
+                    callback_data=AdminNav(action="panel").pack(),
+                )
+            ]
+        ]
+    )
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.edit_text(
+                text=text,
+                reply_markup=kb,
+                parse_mode="HTML",
+            )
+        except TelegramBadRequest as e:
+            if "message is not modified" not in str(e).lower():
+                logger.error("Error closing conflict resolution screen: %s", e)

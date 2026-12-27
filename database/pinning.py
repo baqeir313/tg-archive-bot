@@ -1,12 +1,15 @@
+import asyncio
 import logging
 from typing import Any
 
 try:
-    from .connections import get_db
+    from .connections import get_db, schema_cache_key
 except ImportError:
-    from database.connections import get_db
+    from database.connections import get_db, schema_cache_key
 
 logger = logging.getLogger(__name__)
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 
 __all__ = [
     "ensure_pinned_table",
@@ -21,26 +24,36 @@ __all__ = [
 ]
 
 
-async def ensure_pinned_table(db_path: str) -> None:
-    async with get_db(db_path) as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS pinned_messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                target_type TEXT NOT NULL,
-                target_id INTEGER NOT NULL,
-                channel_id TEXT NOT NULL,
-                message_id INTEGER NOT NULL,
-                is_pinned INTEGER NOT NULL DEFAULT 1,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE (target_type, target_id, channel_id)
-            );
-            """
-        )
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_pinned_messages_lookup ON pinned_messages(target_type, target_id);"
-        )
-        await conn.commit()
+async def ensure_pinned_table(db_path: str, *, force: bool = False) -> None:
+    cache_key = schema_cache_key(db_path)
+    if not force and cache_key is not None and cache_key in _ready:
+        return
+
+    async with _schema_lock:
+        cache_key = schema_cache_key(db_path)
+        if not force and cache_key is not None and cache_key in _ready:
+            return
+
+        async with get_db(db_path) as conn:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pinned_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    target_type TEXT NOT NULL,
+                    target_id INTEGER NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    is_pinned INTEGER NOT NULL DEFAULT 1,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (target_type, target_id, channel_id)
+                );
+                """
+            )
+            await conn.commit()
+
+        final_key = schema_cache_key(db_path)
+        if final_key is not None:
+            _ready.add(final_key)
 
 
 async def set_message_pinned(

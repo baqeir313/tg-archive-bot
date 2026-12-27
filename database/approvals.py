@@ -1,43 +1,60 @@
+import asyncio
 import json
 from typing import Any
 
-from .connections import get_db
+from .connections import get_db, schema_cache_key
+
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 
 
-async def ensure_approval_schema(db_path: str) -> None:
-    async with get_db(db_path) as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS approval_requests (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                request_type TEXT NOT NULL,
-                target_id INTEGER NOT NULL,
-                target_label TEXT NOT NULL DEFAULT '',
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                requested_by INTEGER NOT NULL,
-                requested_name TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending', 'processing', 'approved', 'rejected', 'failed')),
-                owner_message_id INTEGER NOT NULL DEFAULT 0,
-                review_reason TEXT NOT NULL DEFAULT '',
-                reviewed_by INTEGER NOT NULL DEFAULT 0,
-                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                reviewed_at TIMESTAMP DEFAULT NULL,
-                error_text TEXT NOT NULL DEFAULT ''
-            );
-            """
-        )
-        await conn.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_approval_pending_target
-            ON approval_requests(request_type, target_id)
-            WHERE status IN ('pending', 'processing');
-            """
-        )
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_approval_status ON approval_requests(status, created_at);"
-        )
-        await conn.commit()
+async def ensure_approval_schema(db_path: str, *, force: bool = False) -> None:
+    cache_key = schema_cache_key(db_path)
+    if not force and cache_key is not None and cache_key in _ready:
+        return
+
+    async with _schema_lock:
+        cache_key = schema_cache_key(db_path)
+        if not force and cache_key is not None and cache_key in _ready:
+            return
+
+        async with get_db(db_path) as conn:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS approval_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_type TEXT NOT NULL,
+                    target_id INTEGER NOT NULL,
+                    target_label TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    requested_by INTEGER NOT NULL,
+                    requested_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'processing', 'approved', 'rejected', 'failed')),
+                    owner_message_id INTEGER NOT NULL DEFAULT 0,
+                    review_reason TEXT NOT NULL DEFAULT '',
+                    reviewed_by INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    reviewed_at TIMESTAMP DEFAULT NULL,
+                    error_text TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+            await conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_approval_pending_target
+                ON approval_requests(request_type, target_id)
+                WHERE status IN ('pending', 'processing');
+                """
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_approval_status ON approval_requests(status, created_at);"
+            )
+            await conn.commit()
+
+        final_key = schema_cache_key(db_path)
+        if final_key is not None:
+            _ready.add(final_key)
 
 
 def _decode(row: Any) -> dict | None:

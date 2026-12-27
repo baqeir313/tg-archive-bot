@@ -27,7 +27,7 @@ def _admin_callback(event: CallbackQuery) -> bool:
 
 admin_router.message.filter(_admin_message)
 admin_router.callback_query.filter(_admin_callback)
-modules = [common, approvals, panel, exam_hub, import_handler, captions, content_manager, preference, subject, subject_edit, departments, lectures, publishing, pinning, main_index, import_conflict, legacy_import, broadcasts, tracking]
+modules = [common, approvals, tracking, panel, exam_hub, import_handler, captions, pinning, content_manager, preference, subject, subject_edit, departments, lectures, publishing, main_index, import_conflict, legacy_import, broadcasts]
 for mod in modules:
     mod_name = mod.__name__.split('.')[-1]
     r = getattr(mod, 'router', None) or getattr(mod, f'{mod_name}_router', None) or getattr(mod, 'admin_router', None)

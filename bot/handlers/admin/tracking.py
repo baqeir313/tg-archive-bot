@@ -156,7 +156,7 @@ async def render_audit_log_view(callback: CallbackQuery, page: int = 1) -> None:
             text += (
                 f"👤 <b>{admin}</b>: <code>{action}</code>\n"
                 f"   └── <i>{details}</i>\n"
-                f"   └── 🕒 <small>{timestamp}</small>\n\n"
+                f"   └── 🕒 <code>{html.escape(timestamp)}</code>\n\n"
             )
 
     kb = tracking_pagination_keyboard(
@@ -302,7 +302,7 @@ async def render_bot_usage_view(event: CallbackQuery | Message, page: int = 1) -
             lines.append(
                 f"{idx}. {icon} <b>{name}</b> ({uname}) [<code>{uid}</code>]\n"
                 f"   └── {acad_info}\n"
-                f"   └── 🕒 <small>{ts}</small>{dl_str}\n"
+                f"   └── 🕒 <code>{html.escape(ts)}</code>{dl_str}\n"
             )
         text = "\n".join(lines)
 

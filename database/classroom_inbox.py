@@ -1,10 +1,13 @@
+import asyncio
 import logging
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
-from .connections import get_db
+from .connections import get_db, schema_cache_key
 
 logger = logging.getLogger(__name__)
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 
 VALID_STATUSES = frozenset({"pending", "processing", "approved", "rejected", "failed"})
 CLAIM_TARGET_STATUSES = frozenset({"processing", "approved", "rejected"})
@@ -33,62 +36,76 @@ def _normalize_hash(file_hash: str) -> str:
     return str(file_hash or "").strip()
 
 
-async def init_classroom_inbox_schema(db_path: str | Path) -> None:
+async def init_classroom_inbox_schema(db_path: str | Path, *, force: bool = False) -> None:
     """Safely create/migrate the classroom_inbox table and indexes on startup."""
     path = _normalize_db_path(db_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    cache_key = schema_cache_key(str(path))
+    if not force and cache_key is not None and cache_key in _ready:
+        return
 
-    async with get_db(str(path)) as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS classroom_inbox (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                file_hash TEXT NOT NULL UNIQUE,
-                subject_id INTEGER DEFAULT NULL,
-                branch TEXT DEFAULT NULL,
-                lecture_num INTEGER DEFAULT NULL,
-                status TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending', 'processing', 'approved', 'rejected', 'failed')),
-                handled_by INTEGER DEFAULT NULL,
-                handled_by_name TEXT DEFAULT NULL,
-                message_id INTEGER DEFAULT NULL,
-                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE SET NULL
-            );
-            """
-        )
+    async with _schema_lock:
+        cache_key = schema_cache_key(str(path))
+        if not force and cache_key is not None and cache_key in _ready:
+            return
 
-        async with conn.execute("PRAGMA table_info(classroom_inbox);") as cursor:
-            rows = await cursor.fetchall()
-            existing_columns = {
-                row[1] if isinstance(row, tuple) else row["name"]
-                for row in rows
-            }
+        if str(path) != ":memory:":
+            path.parent.mkdir(parents=True, exist_ok=True)
 
-        for col_name, col_def in _REQUIRED_COLUMNS.items():
-            if col_name not in existing_columns:
-                await conn.execute(
-                    f"ALTER TABLE classroom_inbox ADD COLUMN {col_name} {col_def};"
-                )
-                logger.info(
-                    "Table 'classroom_inbox' migrated: added column '%s'",
-                    col_name,
-                )
+        async with get_db(str(path)) as conn:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS classroom_inbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_hash TEXT NOT NULL UNIQUE,
+                    subject_id INTEGER DEFAULT NULL,
+                    branch TEXT DEFAULT NULL,
+                    lecture_num INTEGER DEFAULT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'processing', 'approved', 'rejected', 'failed')),
+                    handled_by INTEGER DEFAULT NULL,
+                    handled_by_name TEXT DEFAULT NULL,
+                    message_id INTEGER DEFAULT NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE SET NULL
+                );
+                """
+            )
 
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_classroom_inbox_status "
-            "ON classroom_inbox(status, created_at);"
-        )
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_classroom_inbox_message "
-            "ON classroom_inbox(message_id);"
-        )
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_classroom_inbox_subject "
-            "ON classroom_inbox(subject_id, branch, lecture_num);"
-        )
-        await conn.commit()
+            async with conn.execute("PRAGMA table_info(classroom_inbox);") as cursor:
+                rows = await cursor.fetchall()
+                existing_columns = {
+                    row[1] if isinstance(row, tuple) else row["name"]
+                    for row in rows
+                }
+
+            for col_name, col_def in _REQUIRED_COLUMNS.items():
+                if col_name not in existing_columns:
+                    await conn.execute(
+                        f"ALTER TABLE classroom_inbox ADD COLUMN {col_name} {col_def};"
+                    )
+                    logger.info(
+                        "Table 'classroom_inbox' migrated: added column '%s'",
+                        col_name,
+                    )
+
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_classroom_inbox_status "
+                "ON classroom_inbox(status, created_at);"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_classroom_inbox_message "
+                "ON classroom_inbox(message_id);"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_classroom_inbox_subject "
+                "ON classroom_inbox(subject_id, branch, lecture_num);"
+            )
+            await conn.commit()
+
+        final_key = schema_cache_key(str(path))
+        if final_key is not None:
+            _ready.add(final_key)
 
 
 async def get_item_by_hash(db_path: str | Path, file_hash: str) -> dict | None:

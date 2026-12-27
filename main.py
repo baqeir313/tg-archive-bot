@@ -196,11 +196,13 @@ async def on_startup(bot: Bot, dispatcher: Dispatcher) -> None:
     # Initialize the feature schemas at startup so legacy databases are
     # upgraded before an administrator presses any Exam Hub or approval button.
     from database import approvals as approvals_db
+    from database import audit_log as audit_log_db
     from database import classroom_inbox as classroom_inbox_db
     from database import exam_hub as exam_hub_db
     from database.student_profiles import init_student_profiles_schema
 
     await approvals_db.ensure_approval_schema(config.database_path)
+    await audit_log_db.ensure_audit_tables(config.database_path)
     await exam_hub_db.init_exam_hub_schema(config.database_path)
     await init_student_profiles_schema(config.database_path)
     await classroom_inbox_db.init_classroom_inbox_schema(config.database_path)
@@ -223,6 +225,15 @@ async def on_shutdown(bot: Bot, dispatcher: Dispatcher) -> None:
     logger.info("Sessions and connection pools closed cleanly.")
 
 
+def _mask_proxy_url(proxy_url: str) -> str:
+    from urllib.parse import urlsplit
+    parsed = urlsplit(proxy_url)
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    scheme = parsed.scheme or "proxy"
+    return f"{scheme}://{host}{port}"
+
+
 async def main() -> None:
     setup_logging()
     logger = logging.getLogger("main")
@@ -234,7 +245,7 @@ async def main() -> None:
     if proxy_url:
         from aiogram.client.session.aiohttp import AiohttpSession
         bot_kwargs['session'] = AiohttpSession(proxy=proxy_url)
-        logger.info('Using Telegram proxy: ' + proxy_url)
+        logger.info('Using Telegram proxy: %s', _mask_proxy_url(proxy_url))
     bot = Bot(**bot_kwargs)
     storage = MemoryStorage()
     dp = Dispatcher(storage=storage)
@@ -246,17 +257,16 @@ async def main() -> None:
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
 
+    drop_pending = os.getenv("DROP_PENDING_UPDATES", "").strip().lower() in ("1", "true", "yes")
     try:
-        await bot.delete_webhook(drop_pending_updates=True)
-        logger.info("Webhook cleared. Starting long polling...")
+        await bot.delete_webhook(drop_pending_updates=drop_pending)
+        logger.info("Webhook cleared (drop_pending_updates=%s). Starting long polling...", drop_pending)
         await dp.start_polling(
             bot,
             allowed_updates=dp.resolve_used_update_types(),
         )
     except Exception as e:
         logger.critical("Fatal runtime exception: %s", e, exc_info=True)
-    finally:
-        await dp.emit_shutdown(bot)
 
 
 if __name__ == "__main__":

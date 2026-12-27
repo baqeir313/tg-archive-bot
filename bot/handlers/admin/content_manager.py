@@ -205,7 +205,7 @@ async def save_changes(event, state, changes):
     await run_operation(event, **selected)
 
 
-@router.callback_query(AdminNav.filter(F.action.in_({'content_mgr', 'bulk_actions', 'bulk_hub', 'visual_identity', 'vis_id', 'pinning'})))
+@router.callback_query(AdminNav.filter(F.action.in_({'content_mgr', 'bulk_actions', 'bulk_hub', 'visual_identity', 'vis_id'})))
 @router.callback_query(F.data.in_({'adm_manage_content', 'adm_bulk_actions', 'bulk_hub', 'bulk_actions', 'ba_hub', 'adm_visual_identity', 'vi_hub'}))
 async def cb_content_start(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
@@ -453,7 +453,7 @@ async def cb_view_single_item(callback: CallbackQuery) -> None:
         await callback.answer('العنصر غير متوفر أو تم حذفه.', show_alert=True)
         return
     await callback.answer()
-    text = f"📄 <b>تفاصيل العنصر:</b>\n━━━━━━━━━━━━━━━━━━━━━\n• النوع: <b>{item['content_kind']}</b> | التسلسل: <b>#{item['item_number']}</b>\n• العنوان: <b>{(html.escape(item['title']) if item.get('title') else 'بدون عنوان إضافي')}</b>\n• الرابط: <code>{html.escape(item.get('post_url') or 'غير متوفر')}</code>\n• الرمز المميز: <b>{item.get('custom_symbol') or 'افتراضي'}</b>\n• المعرف بالقناة: <code>{item.get('message_id', 'يدوي/أرشيفي')}</code>\n━━━━━━━━━━━━━━━━━━━━━"
+    text = f"📄 <b>تفاصيل العنصر:</b>\n━━━━━━━━━━━━━━━━━━━━━\n• النوع: <b>{html.escape(str(item['content_kind']))}</b> | التسلسل: <b>#{html.escape(str(item['item_number']))}</b>\n• العنوان: <b>{(html.escape(str(item['title'])) if item.get('title') else 'بدون عنوان إضافي')}</b>\n• الرابط: <code>{html.escape(str(item.get('post_url') or 'غير متوفر'))}</code>\n• الرمز المميز: <b>{html.escape(str(item.get('custom_symbol') or 'افتراضي'))}</b>\n• المعرف بالقناة: <code>{html.escape(str(item.get('message_id', 'يدوي/أرشيفي')))}</code>\n━━━━━━━━━━━━━━━━━━━━━"
     keyboard_items = [
         [InlineKeyboardButton(text='✏️ تعديل الرقم التسلسلي', callback_data=f'cm_iteditnum_{item_id}'), InlineKeyboardButton(text='🗑️ حذف نهائياً', callback_data=f'cm_itdel_{item_id}')],
         [InlineKeyboardButton(text='‹ رجوع لقائمة العناصر', callback_data=f"cm_items_{item['subject_id']}")]
@@ -573,13 +573,13 @@ async def cb_force_sync_channel(callback: CallbackQuery, bot: Bot) -> None:
     try:
         url = await index_manager.update_subject_index(bot, subj_id, force_recreate=False)
         if url and isinstance(callback.message, Message):
-            await callback.message.answer(f'✅ <b>تمت مزامنة الفهرس بالقناة بنجاح!</b>\n🔗 رابط الرسالة:\n<code>{url}</code>', parse_mode='HTML')
+            await callback.message.answer(f'✅ <b>تمت مزامنة الفهرس بالقناة بنجاح!</b>\n🔗 رابط الرسالة:\n<code>{html.escape(str(url))}</code>', parse_mode='HTML')
         elif isinstance(callback.message, Message):
             await callback.message.answer('⚠️ تعذر تحديث الفهرس، تأكد من صلاحيات المشرف بالقناة.', parse_mode='HTML')
     except Exception as e:
         logger.error('Error syncing index: %s', e)
         if isinstance(callback.message, Message):
-            await callback.message.answer(f'⚠️ حدث خطأ أثناء المزامنة: {e}', parse_mode='HTML')
+            await callback.message.answer(f'⚠️ حدث خطأ أثناء المزامنة: {html.escape(str(e))}', parse_mode='HTML')
 
 
 @router.callback_query(AdminNav.filter(F.action == 'bulk_sym_ask'))

@@ -77,6 +77,7 @@ except ImportError:
         return False
 logger = logging.getLogger(__name__)
 router = Router(name='admin_publishing_router')
+_publishing_users: set[int] = set()
 
 class PublishStates(StatesGroup):
     waiting_for_file = State()
@@ -514,14 +515,30 @@ async def show_confirmation_card(callback: CallbackQuery, state: FSMContext) -> 
 async def cb_execute_final_publish(callback: CallbackQuery, callback_data: PubNav, state: FSMContext, bot: Bot) -> None:
     if not callback.from_user or not is_admin(callback.from_user.id):
         return
+    user_id = callback.from_user.id
+    if user_id in _publishing_users:
+        await callback.answer('⏳ عملية نشر جارية بالفعل...', show_alert=False)
+        return
+    _publishing_users.add(user_id)
+    try:
+        await _execute_final_publish_locked(callback, callback_data, state, bot)
+    finally:
+        _publishing_users.discard(user_id)
+
+
+async def _execute_final_publish_locked(callback: CallbackQuery, callback_data: PubNav, state: FSMContext, bot: Bot) -> None:
     is_silent = bool(callback_data.item_number == 1)
     status_msg = 'جاري النشر الصامت...' if is_silent else 'جاري النشر مع إشعار...'
-    await callback.answer(status_msg, show_alert=False)
     data = await state.get_data()
     file_id = data.get('file_id')
     if not file_id:
         await callback.answer('بيانات الملف مفقودة، يرجى البدء مجدداً.', show_alert=True)
         await state.clear()
+        return
+    library_ch = getattr(config, 'index_channel_id', None) or index_manager.get_main_channel()
+    main_ch = getattr(config, 'main_channel_id', None)
+    if not library_ch or not main_ch:
+        await callback.answer('⚠️ يجب ضبط MAIN_CHANNEL_ID وINDEX_CHANNEL_ID في الإعدادات.', show_alert=True)
         return
     content_type = data.get('content_type', 'document')
     subject_id = data.get('subject_id', 0)
@@ -542,13 +559,12 @@ async def cb_execute_final_publish(callback: CallbackQuery, callback_data: PubNa
     try:
         caption = render_clean_publication_caption(subject_name=subject_name, content_kind=content_kind, item_number=item_number, dept_name=all_dept_names or dept_name, dept_index_url=dept_combined_url, template=tmpl, part_number=int(data.get('part_number') or 0), dept_links=dept_links if len(dept_links) > 1 else None)
     except ValueError as error:
-        await callback.message.answer(html.escape(str(error)), parse_mode='HTML')
+        await callback.answer('تعذر تجهيز كابشن الملف.', show_alert=True)
+        if callback.message:
+            await callback.message.answer(html.escape(str(error)), parse_mode='HTML')
         return
-    library_ch = getattr(config, 'index_channel_id', None) or index_manager.get_main_channel()
-    main_ch = getattr(config, 'main_channel_id', None)
-    if not library_ch or not main_ch:
-        await callback.answer('⚠️ يجب ضبط MAIN_CHANNEL_ID وINDEX_CHANNEL_ID في الإعدادات.', show_alert=True)
-        return
+    await state.clear()
+    await callback.answer(status_msg, show_alert=False)
     library_user = getattr(config, 'index_channel_username', None)
     old_locations: set[tuple[str, int]] = set()
     if replace_mode and data.get('existing_message_id'):
@@ -631,10 +647,6 @@ async def cb_execute_final_publish(callback: CallbackQuery, callback_data: PubNa
     if lecture_id:
         try:
             async with db.get_db(config.database_path) as conn:
-                try:
-                    await conn.execute("ALTER TABLE lectures ADD COLUMN channel_id TEXT DEFAULT '';")
-                except Exception:
-                    pass
                 await conn.execute(
                     'UPDATE lectures SET channel_id = ? WHERE id = ?;',
                     (str(library_ch), lecture_id),

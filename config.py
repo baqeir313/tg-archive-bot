@@ -5,9 +5,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from dotenv import load_dotenv
 
+BASE_DIR = Path(__file__).resolve().parent
+
 env_candidates = [
-    Path(__file__).resolve().parent / ".env",
-    Path(__file__).resolve().parent.parent / ".env",
+    BASE_DIR / ".env",
+    BASE_DIR.parent / ".env",
     Path.cwd() / ".env",
 ]
 
@@ -39,6 +41,18 @@ def clean_username(username_val: str | None) -> str | None:
         return None
     cleaned = str(username_val).strip().lstrip("@")
     return cleaned if cleaned else None
+
+
+def resolve_database_path(raw_path: str) -> str:
+    cleaned = (raw_path or "data/library.db").strip()
+    if not cleaned:
+        cleaned = "data/library.db"
+    if cleaned == ":memory:" or cleaned.startswith("file:"):
+        return cleaned
+    path_obj = Path(cleaned)
+    if not path_obj.is_absolute():
+        path_obj = (BASE_DIR / path_obj).resolve()
+    return str(path_obj)
 
 
 @dataclass
@@ -78,7 +92,7 @@ def load_config() -> Config:
     owner_id_raw = (
         os.getenv("OWNER_ID")
         or os.getenv("SUPER_ADMIN_ID")
-        or "8419770711"
+        or ""
     ).strip()
 
     admin_ids_raw = (
@@ -87,7 +101,7 @@ def load_config() -> Config:
         or owner_id_raw
     ).strip()
 
-    database_path = os.getenv("DATABASE_PATH", "data/library.db").strip()
+    database_path = resolve_database_path(os.getenv("DATABASE_PATH", "data/library.db"))
     classroom_review_raw = os.getenv("CLASSROOM_REVIEW_CHAT_ID", "").strip()
     classroom_review_chat_id: str | int | None = (
         parse_channel_id(classroom_review_raw) if classroom_review_raw else None
@@ -104,14 +118,16 @@ def load_config() -> Config:
     main_channel_id = parse_channel_id(main_ch_raw) if main_ch_raw else ""
     index_channel_id = parse_channel_id(index_ch_raw) if index_ch_raw else main_channel_id
 
-    try:
-        owner_id = int(owner_id_raw)
-    except (TypeError, ValueError):
-        owner_id = 0
-        errors.append("OWNER_ID must be a valid integer.")
-
-    if not owner_id:
-        errors.append("OWNER_ID is missing or empty in .env")
+    owner_id = 0
+    if not owner_id_raw:
+        errors.append("OWNER_ID (or SUPER_ADMIN_ID) is missing or empty in .env")
+    else:
+        try:
+            owner_id = int(owner_id_raw)
+            if owner_id <= 0:
+                errors.append("OWNER_ID must be a positive integer.")
+        except (TypeError, ValueError):
+            errors.append("OWNER_ID must be a valid integer.")
 
     if not admin_ids_raw:
         errors.append("ADMIN_IDS is missing or empty in .env")
@@ -143,12 +159,13 @@ def load_config() -> Config:
             print(f" - {err}", file=sys.stderr)
         sys.exit(1)
 
-    db_parent = Path(database_path).parent
-    if db_parent and not db_parent.exists():
-        try:
-            db_parent.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            pass
+    if database_path != ":memory:" and not database_path.startswith("file:"):
+        db_parent = Path(database_path).parent
+        if db_parent and not db_parent.exists():
+            try:
+                db_parent.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
 
     return Config(
         bot_token=bot_token,

@@ -1,12 +1,15 @@
+import asyncio
 import logging
 from typing import Any
 
 try:
-    from .connections import get_db
+    from .connections import get_db, schema_cache_key
 except ImportError:
-    from database.connections import get_db
+    from database.connections import get_db, schema_cache_key
 
 logger = logging.getLogger(__name__)
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 
 __all__ = [
     "DEFAULT_CAPTION_TEMPLATE",
@@ -28,30 +31,43 @@ DEFAULT_CAPTION_TEMPLATE: str = (
 )
 
 
-async def ensure_captions_table(db_path: str) -> None:
-    async with get_db(db_path) as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS caption_templates (
-                target_type TEXT NOT NULL DEFAULT 'global',
-                target_id INTEGER NOT NULL DEFAULT 0,
-                template_text TEXT NOT NULL,
-                extra_footer TEXT DEFAULT '',
-                is_enabled INTEGER NOT NULL DEFAULT 1,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (target_type, target_id)
-            );
-            """
-        )
-        await conn.execute(
-            """
-            INSERT OR IGNORE INTO caption_templates (
-                target_type, target_id, template_text, extra_footer, is_enabled
-            ) VALUES ('global', 0, ?, '', 1);
-            """,
-            (DEFAULT_CAPTION_TEMPLATE,),
-        )
-        await conn.commit()
+async def ensure_captions_table(db_path: str, *, force: bool = False) -> None:
+    cache_key = schema_cache_key(db_path)
+    if not force and cache_key is not None and cache_key in _ready:
+        return
+
+    async with _schema_lock:
+        cache_key = schema_cache_key(db_path)
+        if not force and cache_key is not None and cache_key in _ready:
+            return
+
+        async with get_db(db_path) as conn:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS caption_templates (
+                    target_type TEXT NOT NULL DEFAULT 'global',
+                    target_id INTEGER NOT NULL DEFAULT 0,
+                    template_text TEXT NOT NULL,
+                    extra_footer TEXT DEFAULT '',
+                    is_enabled INTEGER NOT NULL DEFAULT 1,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (target_type, target_id)
+                );
+                """
+            )
+            await conn.execute(
+                """
+                INSERT OR IGNORE INTO caption_templates (
+                    target_type, target_id, template_text, extra_footer, is_enabled
+                ) VALUES ('global', 0, ?, '', 1);
+                """,
+                (DEFAULT_CAPTION_TEMPLATE,),
+            )
+            await conn.commit()
+
+        final_key = schema_cache_key(db_path)
+        if final_key is not None:
+            _ready.add(final_key)
 
 
 async def get_caption_record(

@@ -1,15 +1,19 @@
+import asyncio
 import logging
 from typing import Any
 
 try:
-    from .connections import get_db
+    from .connections import get_db, schema_cache_key
 except ImportError:
     try:
-        from database.connections import get_db
+        from database.connections import get_db, schema_cache_key
     except ImportError:
         from database.db import get_db
+        schema_cache_key = lambda _p: None
 
 logger = logging.getLogger(__name__)
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 
 __all__ = [
     "get_system_stats",
@@ -32,99 +36,110 @@ __all__ = [
 ]
 
 
-async def _ensure_all_tables(conn) -> None:
-    await conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS admin_preferences (
-            admin_id INTEGER PRIMARY KEY,
-            department_id INTEGER DEFAULT 0,
-            selected_stages TEXT DEFAULT '',
-            current_course INTEGER DEFAULT 0,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        """
-    )
-    await conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS admin_actions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            admin_id INTEGER NOT NULL,
-            admin_name TEXT NOT NULL,
-            action_type TEXT NOT NULL,
-            details TEXT NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        """
-    )
-    await conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS bot_usage_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            user_name TEXT NOT NULL,
-            username TEXT DEFAULT '',
-            activity TEXT NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        """
-    )
-    await conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS index_messages (
-            index_tag TEXT PRIMARY KEY,
-            channel_id TEXT NOT NULL,
-            message_id INTEGER NOT NULL,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        """
-    )
-    await conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS main_index_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            url TEXT NOT NULL,
-            item_type TEXT DEFAULT 'url',
-            section TEXT DEFAULT 'top',
-            sort_order INTEGER DEFAULT 0,
-            is_active INTEGER DEFAULT 1,
-            text_style TEXT NOT NULL DEFAULT 'normal',
-            link_mode TEXT NOT NULL DEFAULT 'hyperlink',
-            is_pinned INTEGER NOT NULL DEFAULT 0,
-            silent INTEGER NOT NULL DEFAULT 0,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        """
-    )
-    async with conn.execute("PRAGMA table_info(main_index_items);") as cur:
-        rows = await cur.fetchall()
-        cols = [r[1] if isinstance(r, tuple) else r["name"] for r in rows]
-        if "text_style" not in cols:
-            try:
-                await conn.execute("ALTER TABLE main_index_items ADD COLUMN text_style TEXT NOT NULL DEFAULT 'normal';")
-            except Exception:
-                pass
-        if "link_mode" not in cols:
-            try:
-                await conn.execute("ALTER TABLE main_index_items ADD COLUMN link_mode TEXT NOT NULL DEFAULT 'hyperlink';")
-            except Exception:
-                pass
-        if "is_pinned" not in cols:
-            try:
-                await conn.execute("ALTER TABLE main_index_items ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0;")
-            except Exception:
-                pass
-        if "silent" not in cols:
-            try:
-                await conn.execute("ALTER TABLE main_index_items ADD COLUMN silent INTEGER NOT NULL DEFAULT 0;")
-            except Exception:
-                pass
-    await conn.commit()
+async def _ensure_all_tables(conn, db_path: str | None = None) -> None:
+    cache_key = schema_cache_key(db_path) if db_path else None
+    if cache_key is not None and cache_key in _ready:
+        return
+
+    async with _schema_lock:
+        if cache_key is not None and cache_key in _ready:
+            return
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS admin_preferences (
+                admin_id INTEGER PRIMARY KEY,
+                department_id INTEGER DEFAULT 0,
+                selected_stages TEXT DEFAULT '',
+                current_course INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS admin_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                admin_id INTEGER NOT NULL,
+                admin_name TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                details TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_usage_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                user_name TEXT NOT NULL,
+                username TEXT DEFAULT '',
+                activity TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS index_messages (
+                index_tag TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS main_index_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                item_type TEXT DEFAULT 'url',
+                section TEXT DEFAULT 'top',
+                sort_order INTEGER DEFAULT 0,
+                is_active INTEGER DEFAULT 1,
+                text_style TEXT NOT NULL DEFAULT 'normal',
+                link_mode TEXT NOT NULL DEFAULT 'hyperlink',
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                silent INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """
+        )
+        async with conn.execute("PRAGMA table_info(main_index_items);") as cur:
+            rows = await cur.fetchall()
+            cols = [r[1] if isinstance(r, tuple) else r["name"] for r in rows]
+            if "text_style" not in cols:
+                try:
+                    await conn.execute("ALTER TABLE main_index_items ADD COLUMN text_style TEXT NOT NULL DEFAULT 'normal';")
+                except Exception:
+                    pass
+            if "link_mode" not in cols:
+                try:
+                    await conn.execute("ALTER TABLE main_index_items ADD COLUMN link_mode TEXT NOT NULL DEFAULT 'hyperlink';")
+                except Exception:
+                    pass
+            if "is_pinned" not in cols:
+                try:
+                    await conn.execute("ALTER TABLE main_index_items ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0;")
+                except Exception:
+                    pass
+            if "silent" not in cols:
+                try:
+                    await conn.execute("ALTER TABLE main_index_items ADD COLUMN silent INTEGER NOT NULL DEFAULT 0;")
+                except Exception:
+                    pass
+        await conn.commit()
+        if db_path:
+            final_key = schema_cache_key(db_path)
+            if final_key is not None:
+                _ready.add(final_key)
 
 
 async def get_system_stats(db_path: str) -> dict[str, int]:
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         depts = 0
         subjs = 0
         lects = 0
@@ -172,7 +187,7 @@ async def _resolve_index_tag_column(conn) -> str:
 
 async def get_index_message(db_path: str, index_type: str) -> dict | None:
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         col = await _resolve_index_tag_column(conn)
         async with conn.execute(
             f"SELECT * FROM index_messages WHERE {col} = ? LIMIT 1;",
@@ -184,7 +199,7 @@ async def get_index_message(db_path: str, index_type: str) -> dict | None:
 
 async def get_main_index_message_id(db_path: str) -> int | None:
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         try:
             async with conn.execute("SELECT value FROM bot_settings WHERE key = 'main_index_message_id';") as cur:
                 row = await cur.fetchone()
@@ -211,7 +226,7 @@ async def save_index_message(
     db_path: str, index_type: str, channel_id: str | int, message_id: int
 ) -> None:
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         col = await _resolve_index_tag_column(conn)
         await conn.execute(
             f"""
@@ -264,7 +279,7 @@ async def save_stage_index_message(
 
 async def get_admin_preferences(db_path: str, admin_id: int) -> dict:
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         async with conn.execute(
             "SELECT department_id, selected_stages, current_course FROM admin_preferences WHERE admin_id = ?;",
             (admin_id,),
@@ -290,7 +305,7 @@ async def save_admin_preferences(
 ) -> None:
     stages_str = ",".join(str(s) for s in sorted(set(selected_stages)))
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         await conn.execute(
             """
             INSERT INTO admin_preferences (admin_id, department_id, selected_stages, current_course, updated_at)
@@ -309,7 +324,7 @@ async def save_admin_preferences(
 async def log_admin_action(db_path: str, admin_id: int, admin_name: str, action_type: str, details: str = '', target: str = '', *args, **kwargs) -> None:
     try:
         async with get_db(db_path) as conn:
-            await _ensure_all_tables(conn)
+            await _ensure_all_tables(conn, db_path)
             await conn.execute(
                 """
                 INSERT INTO admin_actions (admin_id, admin_name, action_type, details)
@@ -324,7 +339,7 @@ async def log_admin_action(db_path: str, admin_id: int, admin_name: str, action_
 
 async def get_recent_admin_actions(db_path: str, limit: int = 15) -> list[dict]:
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         async with conn.execute(
             """
             SELECT * FROM admin_actions
@@ -343,7 +358,7 @@ async def log_bot_activity(
     try:
         clean_handle = f"@{username.lstrip('@')}" if username else "بدون معرف"
         async with get_db(db_path) as conn:
-            await _ensure_all_tables(conn)
+            await _ensure_all_tables(conn, db_path)
             await conn.execute(
                 """
                 INSERT INTO bot_usage_log (user_id, user_name, username, activity)
@@ -360,7 +375,7 @@ async def get_bot_usage_logs(
     db_path: str, limit: int = 8, offset: int = 0
 ) -> list[dict]:
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         async with conn.execute(
             """
             SELECT * FROM bot_usage_log
@@ -375,7 +390,7 @@ async def get_bot_usage_logs(
 
 async def get_main_index_items(db_path: str, only_active: bool = True) -> list[dict]:
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         query = "SELECT * FROM main_index_items"
         if only_active:
             query += " WHERE is_active = 1"
@@ -387,7 +402,7 @@ async def get_main_index_items(db_path: str, only_active: bool = True) -> list[d
 
 async def get_main_index_item_by_id(db_path: str, item_id: int) -> dict | None:
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         async with conn.execute(
             "SELECT * FROM main_index_items WHERE id = ?;",
             (item_id,),
@@ -416,7 +431,7 @@ async def add_main_index_item(
 
     try:
         async with get_db(db_path) as conn:
-            await _ensure_all_tables(conn)
+            await _ensure_all_tables(conn, db_path)
             cursor = await conn.execute(
                 """
                 INSERT INTO main_index_items (
@@ -435,7 +450,7 @@ async def add_main_index_item(
 
 async def delete_main_index_item(db_path: str, item_id: int) -> bool:
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         cur = await conn.execute("DELETE FROM main_index_items WHERE id = ?;", (item_id,))
         await conn.commit()
         return cur.rowcount > 0
@@ -496,7 +511,7 @@ async def update_main_index_item(
     query = f"UPDATE main_index_items SET {', '.join(fields)} WHERE id = ?;"
 
     async with get_db(db_path) as conn:
-        await _ensure_all_tables(conn)
+        await _ensure_all_tables(conn, db_path)
         cur = await conn.execute(query, tuple(values))
         await conn.commit()
         return cur.rowcount > 0

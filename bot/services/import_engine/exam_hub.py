@@ -107,6 +107,106 @@ def render_bundle_admin_details(bundle: dict) -> str:
         f"• عدد المواد المضافة بالحزمة: <b>{int(bundle.get('summary_count') or 0)}</b>",
     ])
 
+_HTML_TOKEN_RE = re.compile(
+    r"(<[^>]+>|&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);|[^<&]+|[<&])"
+)
+_VOID_HTML_TAGS = frozenset({"br", "hr", "img", "input", "meta", "link"})
+
+
+def _safe_truncate_html(text: str, limit: int) -> str:
+    """Safely truncate Telegram HTML to <= limit characters without splitting tags/entities
+    or leaving unclosed HTML tags. Returns text byte-for-byte unchanged when len(text) <= limit.
+    """
+    if len(text) <= limit:
+        return text
+    if limit <= 0:
+        return ""
+
+    out: list[str] = []
+    out_len = 0
+    tag_stack: list[str] = []
+    closing_len = 0
+
+    for tok in _HTML_TOKEN_RE.findall(text):
+        if tok.startswith("<") and tok.endswith(">"):
+            inner = tok[1:-1].strip()
+            if not inner or inner.startswith("!"):
+                if out_len + len(tok) + closing_len <= limit:
+                    out.append(tok)
+                    out_len += len(tok)
+                else:
+                    break
+                continue
+
+            if inner.startswith("/"):
+                tag_name = inner[1:].strip().split()[0].lower()
+                if tag_stack and tag_stack[-1] == tag_name:
+                    close_tok = f"</{tag_name}>"
+                    out.append(close_tok)
+                    out_len += len(close_tok)
+                    tag_stack.pop()
+                    closing_len -= len(close_tok)
+                continue
+
+            tag_name = inner.split()[0].rstrip("/").lower()
+            is_self_closing = inner.endswith("/") or tag_name in _VOID_HTML_TAGS
+            if is_self_closing:
+                if out_len + len(tok) + closing_len <= limit:
+                    out.append(tok)
+                    out_len += len(tok)
+                else:
+                    break
+            else:
+                close_len = len(tag_name) + 3  # </tag>
+                if out_len + len(tok) + closing_len + close_len <= limit:
+                    out.append(tok)
+                    out_len += len(tok)
+                    tag_stack.append(tag_name)
+                    closing_len += close_len
+                else:
+                    break
+        elif tok.startswith("&") and tok.endswith(";"):
+            if out_len + len(tok) + closing_len <= limit:
+                out.append(tok)
+                out_len += len(tok)
+            else:
+                break
+        else:
+            avail = limit - out_len - closing_len
+            if avail <= 0:
+                break
+            if len(tok) <= avail:
+                out.append(tok)
+                out_len += len(tok)
+            else:
+                chunk = tok[:avail]
+                nl_pos = chunk.rfind("\n")
+                if nl_pos > 0:
+                    chunk = chunk[:nl_pos]
+                else:
+                    sp_pos = chunk.rfind(" ")
+                    if sp_pos > 0:
+                        chunk = chunk[:sp_pos]
+                out.append(chunk)
+                out_len += len(chunk)
+                break
+
+    # Remove any empty trailing opening tags that ended up with no body content
+    while tag_stack and out and out[-1].startswith("<") and not out[-1].startswith("</"):
+        last_open = out[-1]
+        last_name = last_open[1:-1].strip().split()[0].rstrip("/").lower()
+        if last_name == tag_stack[-1]:
+            out.pop()
+            tag_stack.pop()
+        else:
+            break
+
+    for tag_name in reversed(tag_stack):
+        out.append(f"</{tag_name}>")
+
+    return "".join(out)
+
+
 def render_bundle_structured_post(bundle: dict, structured_depts: list[dict]) -> str:
     exam_type = str(bundle.get("exam_type") or "mid").lower()
     short_exam = short_exam_label(exam_type)
@@ -170,7 +270,7 @@ def render_bundle_structured_post(bundle: dict, structured_depts: list[dict]) ->
 
     if dept_blocks:
         lines.append("\n".join(dept_blocks))
-    return "\n".join(lines)[:4050]
+    return _safe_truncate_html("\n".join(lines), 4050)
 
 
 def render_exam_summary_caption_v2(bundle: dict, subject: dict, branch: str = "theory", department_names: list[str] | None = None) -> str:
@@ -200,7 +300,7 @@ def render_exam_summary_caption_v2(bundle: dict, subject: dict, branch: str = "t
         # خط فاصل مختصر
         lines.append("━━━")
         lines.append(f'• <a href="{html.escape(bundle_url, quote=True)}">العودة إلى ملخصات {short_exam} ({html.escape(col_lbl)})</a>')
-    return "\n".join(lines)[:1020]
+    return _safe_truncate_html("\n".join(lines), 1020)
 
 
 async def save_summary_as_draft_v2(

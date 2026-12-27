@@ -1,21 +1,57 @@
 """Persistent student preferences; no changes to the academic archive."""
 
+import asyncio
+import logging
+from typing import Any
+
 from database import db
+from database.connections import schema_cache_key
+
+logger = logging.getLogger(__name__)
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 
 
 async def init_student_profiles_schema(db_path: str) -> None:
-    async with db.get_db(db_path) as conn:
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS student_profiles (
-                user_id INTEGER PRIMARY KEY,
-                dept_id INTEGER NOT NULL,
-                stage INTEGER NOT NULL CHECK(stage BETWEEN 1 AND 4),
-                course INTEGER NOT NULL CHECK(course IN (1, 2)),
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(dept_id) REFERENCES departments(id) ON DELETE CASCADE
-            )
-        """)
-        await conn.commit()
+    async with _schema_lock:
+        async with db.get_db(db_path) as conn:
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS student_profiles (
+                    user_id INTEGER PRIMARY KEY,
+                    dept_id INTEGER NOT NULL,
+                    stage INTEGER NOT NULL CHECK(stage BETWEEN 1 AND 4),
+                    course INTEGER NOT NULL CHECK(course IN (1, 2)),
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(dept_id) REFERENCES departments(id) ON DELETE CASCADE
+                )
+            """)
+            await conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_student_profiles_lookup
+                ON student_profiles(dept_id, stage, course)
+            """)
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS bot_users (
+                    user_id INTEGER PRIMARY KEY,
+                    full_name TEXT NOT NULL DEFAULT '',
+                    username TEXT NOT NULL DEFAULT '',
+                    first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_active TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    downloads_count INTEGER NOT NULL DEFAULT 0,
+                    is_blocked INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            await conn.commit()
+
+        key = schema_cache_key(db_path)
+        if key is not None:
+            _ready.add(key)
+
+
+async def _ensure_student_profiles_ready(db_path: str) -> None:
+    key = schema_cache_key(db_path)
+    if key is not None and key in _ready:
+        return
+    await init_student_profiles_schema(db_path)
 
 
 async def get_student_profile(db_path: str, user_id: int) -> dict | None:
@@ -62,18 +98,8 @@ async def touch_bot_user(
     inc = 1 if increment_download else 0
     blk = 1 if is_blocked else 0
     try:
+        await _ensure_student_profiles_ready(db_path)
         async with db.get_db(db_path) as conn:
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS bot_users (
-                    user_id INTEGER PRIMARY KEY,
-                    full_name TEXT NOT NULL DEFAULT '',
-                    username TEXT NOT NULL DEFAULT '',
-                    first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    last_active TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    downloads_count INTEGER NOT NULL DEFAULT 0,
-                    is_blocked INTEGER NOT NULL DEFAULT 0
-                )
-            """)
             await conn.execute("""
                 INSERT INTO bot_users (user_id, full_name, username, downloads_count, is_blocked)
                 VALUES (?, ?, ?, ?, ?)
@@ -85,5 +111,5 @@ async def touch_bot_user(
                     is_blocked = ?
             """, (user_id, clean_name, clean_user, inc, blk, inc, blk))
             await conn.commit()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("touch_bot_user failed for user %s: %s", user_id, e)

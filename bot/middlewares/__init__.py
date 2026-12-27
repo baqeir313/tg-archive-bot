@@ -17,25 +17,28 @@ except ImportError:
         DatabaseMiddleware = None
 
 try:
-    from .user import UserActivityMiddleware
+    from .user import UserMiddleware
 except ImportError:
     try:
-        from bot.middlewares.user import UserActivityMiddleware
+        from bot.middlewares.user import UserMiddleware
     except ImportError:
-        UserActivityMiddleware = None
+        UserMiddleware = None
+
+UserActivityMiddleware = UserMiddleware
 
 __all__ = [
     "LoggingMiddleware",
     "DatabaseMiddleware",
+    "UserMiddleware",
     "UserActivityMiddleware",
     "register_middlewares",
 ]
 
 
 def register_middlewares(dp: Dispatcher) -> None:
-    if LoggingMiddleware:
-        dp.update.outer_middleware(LoggingMiddleware())
     if DatabaseMiddleware:
         dp.update.outer_middleware(DatabaseMiddleware())
-    if UserActivityMiddleware:
-        dp.update.outer_middleware(UserActivityMiddleware())
+    if LoggingMiddleware:
+        dp.update.outer_middleware(LoggingMiddleware())
+    if UserMiddleware:
+        dp.update.outer_middleware(UserMiddleware())

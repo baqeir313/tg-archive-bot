@@ -1,10 +1,14 @@
+import asyncio
 from typing import Any
-from datetime import datetime
 
 try:
-    from database.connections import get_db
+    from database.connections import get_db, schema_cache_key
 except ImportError:
     from database.db import get_db
+    schema_cache_key = lambda _p: None
+
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 
 __all__ = [
     "ensure_audit_tables",
@@ -20,74 +24,106 @@ __all__ = [
 ]
 
 
-async def ensure_audit_tables(db_path: str) -> None:
-    async with get_db(db_path) as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS admin_actions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                admin_id INTEGER NOT NULL,
-                admin_name TEXT NOT NULL,
-                action_type TEXT NOT NULL,
-                details TEXT NOT NULL,
-                target_type TEXT DEFAULT '',
-                target_id INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            """
-        )
-        await conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_admin_actions_admin_id 
-            ON admin_actions (admin_id);
-            """
-        )
-        await conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_admin_actions_action_type 
-            ON admin_actions (action_type);
-            """
-        )
-        await conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_admin_actions_created_at 
-            ON admin_actions (created_at);
-            """
-        )
+async def _table_columns(conn: Any, table_name: str) -> set[str]:
+    async with conn.execute(f"PRAGMA table_info({table_name});") as cur:
+        rows = await cur.fetchall()
+        return {r[1] if isinstance(r, tuple) else r["name"] for r in rows}
 
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS bot_usage_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                full_name TEXT DEFAULT '',
-                username TEXT DEFAULT '',
-                action TEXT NOT NULL,
-                details TEXT DEFAULT '',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            """
-        )
-        await conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_bot_usage_user_id 
-            ON bot_usage_log (user_id);
-            """
-        )
-        await conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_bot_usage_action 
-            ON bot_usage_log (action);
-            """
-        )
-        await conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_bot_usage_created_at 
-            ON bot_usage_log (created_at);
-            """
-        )
 
-        await conn.commit()
+async def ensure_audit_tables(db_path: str, *, force: bool = False) -> None:
+    cache_key = schema_cache_key(db_path)
+    if not force and cache_key is not None and cache_key in _ready:
+        return
+
+    async with _schema_lock:
+        cache_key = schema_cache_key(db_path)
+        if not force and cache_key is not None and cache_key in _ready:
+            return
+
+        async with get_db(db_path) as conn:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS admin_actions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    admin_id INTEGER NOT NULL,
+                    admin_name TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    details TEXT NOT NULL,
+                    target TEXT DEFAULT '',
+                    target_type TEXT DEFAULT '',
+                    target_id INTEGER DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            aa_cols = await _table_columns(conn, "admin_actions")
+            if "target" not in aa_cols:
+                await conn.execute("ALTER TABLE admin_actions ADD COLUMN target TEXT DEFAULT '';")
+            if "target_type" not in aa_cols:
+                await conn.execute("ALTER TABLE admin_actions ADD COLUMN target_type TEXT DEFAULT '';")
+            if "target_id" not in aa_cols:
+                await conn.execute("ALTER TABLE admin_actions ADD COLUMN target_id INTEGER DEFAULT 0;")
+
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_admin_actions_admin_id
+                ON admin_actions (admin_id);
+                """
+            )
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_admin_actions_action_type
+                ON admin_actions (action_type);
+                """
+            )
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_admin_actions_created_at
+                ON admin_actions (created_at);
+                """
+            )
+
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bot_usage_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    user_name TEXT NOT NULL DEFAULT '',
+                    username TEXT DEFAULT '',
+                    activity TEXT NOT NULL DEFAULT '',
+                    details TEXT DEFAULT '',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            usage_cols = await _table_columns(conn, "bot_usage_log")
+            if "user_name" not in usage_cols:
+                await conn.execute("ALTER TABLE bot_usage_log ADD COLUMN user_name TEXT NOT NULL DEFAULT '';")
+            if "username" not in usage_cols:
+                await conn.execute("ALTER TABLE bot_usage_log ADD COLUMN username TEXT DEFAULT '';")
+            if "activity" not in usage_cols:
+                await conn.execute("ALTER TABLE bot_usage_log ADD COLUMN activity TEXT NOT NULL DEFAULT '';")
+            if "details" not in usage_cols:
+                await conn.execute("ALTER TABLE bot_usage_log ADD COLUMN details TEXT DEFAULT '';")
+
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_bot_usage_user_id
+                ON bot_usage_log (user_id);
+                """
+            )
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_bot_usage_created_at
+                ON bot_usage_log (created_at);
+                """
+            )
+
+            await conn.commit()
+
+        final_key = schema_cache_key(db_path)
+        if final_key is not None:
+            _ready.add(final_key)
 
 
 async def log_action(
@@ -142,14 +178,23 @@ async def log_user_activity(
     details: str = "",
 ) -> int:
     await ensure_audit_tables(db_path)
+    user_name = (full_name or "").strip() or "مستخدم"
+    clean_username = f"@{username.lstrip('@')}" if username else ""
+    clean_action = (action or "").strip()
+    clean_details = (details or "").strip()
+    if clean_action and clean_details:
+        activity_val = f"{clean_action} | {clean_details}"
+    else:
+        activity_val = clean_action or clean_details
+
     async with get_db(db_path) as conn:
         async with conn.execute(
             """
             INSERT INTO bot_usage_log (
-                user_id, full_name, username, action, details
+                user_id, user_name, username, activity, details
             ) VALUES (?, ?, ?, ?, ?);
             """,
-            (user_id, full_name, username, action, details),
+            (user_id, user_name, clean_username, activity_val, clean_details),
         ) as cur:
             await conn.commit()
             return cur.lastrowid or 0

@@ -34,18 +34,12 @@ try:
         import_validator,
     )
 except ImportError:
-    try:
-        from . import (
-            import_matcher,
-            import_parser,
-            import_services,
-            import_validator,
-        )
-    except ImportError:
-        import import_matcher
-        import import_parser
-        import import_services
-        import import_validator
+    from . import (
+        import_matcher,
+        import_parser,
+        import_services,
+        import_validator,
+    )
 
 try:
     from bot.services.tracking_services import log_admin_action

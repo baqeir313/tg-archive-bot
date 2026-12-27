@@ -1,16 +1,20 @@
+import asyncio
 import logging
 import re
 from typing import Any, Dict, List, Optional, Set
 
 try:
-    from .connections import get_db
+    from .connections import get_db, schema_cache_key
 except ImportError:
     try:
-        from database.connections import get_db
+        from database.connections import get_db, schema_cache_key
     except ImportError:
         from database.db import get_db
+        schema_cache_key = lambda _p: None
 
 logger = logging.getLogger(__name__)
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 
 __all__ = [
     "ensure_visual_identity_tables",
@@ -57,97 +61,110 @@ async def _get_table_columns(conn: Any, table_name: str) -> Set[str]:
         return set()
 
 
-async def ensure_visual_identity_tables(db_path: str) -> None:
-    async with get_db(db_path) as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS visual_presets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
-                separator TEXT NOT NULL DEFAULT '─────────────────────────',
-                button_text TEXT NOT NULL DEFAULT 'فتح',
-                link_style TEXT NOT NULL DEFAULT 'hyperlink',
-                symbol TEXT NOT NULL DEFAULT '',
-                symbol_position TEXT NOT NULL DEFAULT 'item',
-                header_text TEXT NOT NULL DEFAULT '',
-                text_style TEXT NOT NULL DEFAULT 'normal',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            """
-        )
+async def ensure_visual_identity_tables(db_path: str, *, force: bool = False) -> None:
+    cache_key = schema_cache_key(db_path)
+    if not force and cache_key is not None and cache_key in _ready:
+        return
 
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS visual_assets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                asset_type TEXT NOT NULL,
-                value TEXT NOT NULL,
-                label TEXT DEFAULT '',
-                category TEXT DEFAULT 'general',
-                UNIQUE(asset_type, value)
-            );
-            """
-        )
+    async with _schema_lock:
+        cache_key = schema_cache_key(db_path)
+        if not force and cache_key is not None and cache_key in _ready:
+            return
 
-        await conn.execute(
-            """
-            UPDATE visual_presets 
-            SET button_text = 'فتح' 
-            WHERE button_text IN ('فتح ↗️', 'تحميل', 'تحميل ↗️', 'دخول ↗️');
-            """
-        )
-
-        await conn.execute(
-            """
-            UPDATE visual_presets 
-            SET symbol = '' 
-            WHERE symbol IN ('-', '■', '▫️', '🔹', '🔸', '•', '★', '◼️', '▪️');
-            """
-        )
-
-        default_presets = [
-            ("قياسي بسيط (الافتراضي)", "─────────────────────────", "فتح", "hyperlink", "", "item", "", "normal"),
-            ("أكاديمي رسمي", "─────────────────────────", "فتح", "hyperlink", "", "item", "", "bold"),
-            ("نمط مقتبس (Quote)", "─────────────────────────", "فتح", "hyperlink", "", "item", "", "quote"),
-            ("فاصل متقطع (Dotted)", "┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈", "فتح", "hyperlink", "", "item", "", "normal"),
-        ]
-
-        for p_name, p_sep, p_btn, p_lnk, p_sym, p_pos, p_hdr, p_txt in default_presets:
+        async with get_db(db_path) as conn:
             await conn.execute(
                 """
-                INSERT INTO visual_presets (
-                    name, separator, button_text, link_style, symbol, symbol_position, header_text, text_style
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(name) DO UPDATE SET
-                    separator = excluded.separator,
-                    button_text = excluded.button_text,
-                    symbol = excluded.symbol;
-                """,
-                (p_name, p_sep, p_btn, p_lnk, p_sym, p_pos, p_hdr, p_txt),
+                CREATE TABLE IF NOT EXISTS visual_presets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    separator TEXT NOT NULL DEFAULT '─────────────────────────',
+                    button_text TEXT NOT NULL DEFAULT 'فتح',
+                    link_style TEXT NOT NULL DEFAULT 'hyperlink',
+                    symbol TEXT NOT NULL DEFAULT '',
+                    symbol_position TEXT NOT NULL DEFAULT 'item',
+                    header_text TEXT NOT NULL DEFAULT '',
+                    text_style TEXT NOT NULL DEFAULT 'normal',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
             )
 
-        default_assets = [
-            ("separator", "─────────────────────────", "خط متقطع قياسي (افتراضي)", "lines"),
-            ("separator", "━━━━━━━━━━━━━━━━━━━━━", "خط عريض", "lines"),
-            ("separator", "┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈", "خط نقطي", "lines"),
-            ("separator", "═════════════════════", "خط مزدوج", "lines"),
-            ("separator", "---------------------", "شرطات متصلة", "lines"),
-            ("symbol", "", "بدون رمز (افتراضي)", "symbols"),
-            ("symbol", "•", "نقطة دائرية", "symbols"),
-            ("symbol", "▫️", "مربع صغير", "symbols"),
-            ("symbol", "🔹", "معين أزرق", "symbols"),
-        ]
-
-        for a_type, a_val, a_lbl, a_cat in default_assets:
             await conn.execute(
                 """
-                INSERT OR IGNORE INTO visual_assets (asset_type, value, label, category)
-                VALUES (?, ?, ?, ?);
-                """,
-                (a_type, a_val, a_lbl, a_cat),
+                CREATE TABLE IF NOT EXISTS visual_assets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    asset_type TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    label TEXT DEFAULT '',
+                    category TEXT DEFAULT 'general',
+                    UNIQUE(asset_type, value)
+                );
+                """
             )
 
-        await conn.commit()
+            await conn.execute(
+                """
+                UPDATE visual_presets
+                SET button_text = 'فتح'
+                WHERE button_text IN ('فتح ↗️', 'تحميل', 'تحميل ↗️', 'دخول ↗️');
+                """
+            )
+
+            await conn.execute(
+                """
+                UPDATE visual_presets
+                SET symbol = ''
+                WHERE symbol IN ('-', '■', '▫️', '🔹', '🔸', '•', '★', '◼️', '▪️');
+                """
+            )
+
+            default_presets = [
+                ("قياسي بسيط (الافتراضي)", "─────────────────────────", "فتح", "hyperlink", "", "item", "", "normal"),
+                ("أكاديمي رسمي", "─────────────────────────", "فتح", "hyperlink", "", "item", "", "bold"),
+                ("نمط مقتبس (Quote)", "─────────────────────────", "فتح", "hyperlink", "", "item", "", "quote"),
+                ("فاصل متقطع (Dotted)", "┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈", "فتح", "hyperlink", "", "item", "", "normal"),
+            ]
+
+            for p_name, p_sep, p_btn, p_lnk, p_sym, p_pos, p_hdr, p_txt in default_presets:
+                await conn.execute(
+                    """
+                    INSERT INTO visual_presets (
+                        name, separator, button_text, link_style, symbol, symbol_position, header_text, text_style
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(name) DO UPDATE SET
+                        separator = excluded.separator,
+                        button_text = excluded.button_text,
+                        symbol = excluded.symbol;
+                    """,
+                    (p_name, p_sep, p_btn, p_lnk, p_sym, p_pos, p_hdr, p_txt),
+                )
+
+            default_assets = [
+                ("separator", "─────────────────────────", "خط متقطع قياسي (افتراضي)", "lines"),
+                ("separator", "━━━━━━━━━━━━━━━━━━━━━", "خط عريض", "lines"),
+                ("separator", "┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈", "خط نقطي", "lines"),
+                ("separator", "═════════════════════", "خط مزدوج", "lines"),
+                ("separator", "---------------------", "شرطات متصلة", "lines"),
+                ("symbol", "", "بدون رمز (افتراضي)", "symbols"),
+                ("symbol", "•", "نقطة دائرية", "symbols"),
+                ("symbol", "▫️", "مربع صغير", "symbols"),
+                ("symbol", "🔹", "معين أزرق", "symbols"),
+            ]
+
+            for a_type, a_val, a_lbl, a_cat in default_assets:
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO visual_assets (asset_type, value, label, category)
+                    VALUES (?, ?, ?, ?);
+                    """,
+                    (a_type, a_val, a_lbl, a_cat),
+                )
+
+            await conn.commit()
+
+        final_key = schema_cache_key(db_path)
+        if final_key is not None:
+            _ready.add(final_key)
 
 
 async def create_preset(

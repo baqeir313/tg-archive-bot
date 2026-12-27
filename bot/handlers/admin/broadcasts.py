@@ -35,12 +35,16 @@ except ImportError:
         class AdminNav(CallbackData, prefix="adm"):
             action: str
             dept_id: int = 0
+            year: int = 0
+            course: int = 0
             subject_id: int = 0
+            lecture_id: int = 0
+            page: int = 1
 
         class BroadcastNav(CallbackData, prefix="bc"):
             action: str
-            silent: int = 0
             target: str = ""
+            silent: int = 0
 
         def cancel_admin_keyboard(back_target: str = "panel") -> InlineKeyboardMarkup:
             return InlineKeyboardMarkup(
@@ -72,6 +76,7 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 router = Router(name="admin_broadcasts_router")
+_broadcasting_users: set[int] = set()
 
 
 # ==================== بناء كيبورد مفاتيح التبديل (Toggles) ====================
@@ -337,121 +342,142 @@ async def execute_broadcast(
         await callback.answer("ليس لديك صلاحيات المشرف.", show_alert=True)
         return
 
-    data = await state.get_data()
-    msg_id = data.get("broadcast_msg_id")
-    from_chat = data.get("broadcast_chat_id")
-    content_summary = data.get("content_summary", "تبليغ عام")
-    is_silent = data.get("is_silent", False)
-    is_pinned = data.get("is_pinned", False)
-    use_forward_mode = data.get("use_forward_mode", False)
-
-    if not msg_id or not from_chat:
-        await callback.answer("انتهت جلسة التبليغ، يرجى إعادة المحاولة.", show_alert=True)
-        await state.clear()
+    user_id = callback.from_user.id
+    if user_id in _broadcasting_users:
+        await callback.answer("⏳ جاري نشر التبليغ بالفعل...", show_alert=False)
         return
 
-    main_ch = getattr(config, "main_channel_id", None)
-    if not main_ch:
-        await callback.answer("⚠️ لم يتم تحديد معرّف القناة الرئيسية (main_channel_id) في ملف config!", show_alert=True)
-        return
-
-    main_username = getattr(config, "main_channel_username", None)
-    await callback.answer("⏳ جاري نشر التبليغ للقناة...")
-
+    _broadcasting_users.add(user_id)
     try:
-        if use_forward_mode:
-            sent_msg = await bot.forward_message(
-                chat_id=main_ch,
-                from_chat_id=from_chat,
-                message_id=msg_id,
-                disable_notification=is_silent,
-            )
-            sent_msg_id = sent_msg.message_id
-        else:
-            copied = await bot.copy_message(
-                chat_id=main_ch,
-                from_chat_id=from_chat,
-                message_id=msg_id,
-                disable_notification=is_silent,
-            )
-            sent_msg_id = copied.message_id
+        data = await state.get_data()
+        msg_id = data.get("broadcast_msg_id")
+        from_chat = data.get("broadcast_chat_id")
+        content_summary = data.get("content_summary", "تبليغ عام")
+        is_silent = data.get("is_silent", False)
+        is_pinned = data.get("is_pinned", False)
+        use_forward_mode = data.get("use_forward_mode", False)
 
-        if not sent_msg_id:
-            if callback.message and isinstance(callback.message, Message):
-                await callback.message.edit_text("⚠️ فشل إرسال التبليغ للقناة. تأكد من صلاحيات المشرف.")
+        if not msg_id or not from_chat:
+            await callback.answer("انتهت جلسة التبليغ، يرجى إعادة المحاولة.", show_alert=True)
+            await state.clear()
             return
 
-        # معالجة التثبيت المستقلة
-        pin_success = False
-        if is_pinned:
-            try:
-                await bot.pin_chat_message(
+        main_ch = getattr(config, "main_channel_id", None)
+        if not main_ch:
+            await callback.answer("⚠️ لم يتم تحديد معرّف القناة الرئيسية (main_channel_id) في ملف config!", show_alert=True)
+            return
+
+        main_username = getattr(config, "main_channel_username", None)
+        await state.clear()
+        await callback.answer("⏳ جاري نشر التبليغ للقناة...")
+
+        try:
+            if use_forward_mode:
+                sent_msg = await bot.forward_message(
                     chat_id=main_ch,
-                    message_id=sent_msg_id,
+                    from_chat_id=from_chat,
+                    message_id=msg_id,
                     disable_notification=is_silent,
                 )
-                pin_success = True
-            except TelegramBadRequest as pin_err:
-                logger.warning("تعذر تثبيت رسالة التبليغ في القناة %s: %s", main_ch, pin_err)
+                sent_msg_id = sent_msg.message_id
+            else:
+                copied = await bot.copy_message(
+                    chat_id=main_ch,
+                    from_chat_id=from_chat,
+                    message_id=msg_id,
+                    disable_notification=is_silent,
+                )
+                sent_msg_id = copied.message_id
 
-        post_url = build_post_url(main_ch, main_username, sent_msg_id)
+            if not sent_msg_id:
+                if callback.message and isinstance(callback.message, Message):
+                    await callback.message.edit_text("⚠️ فشل إرسال التبليغ للقناة. تأكد من صلاحيات المشرف.")
+                return
 
-        # صياغة وصف الحالة
-        mode_labels: list[str] = []
-        mode_labels.append("صامت" if is_silent else "مع إشعار")
-        if is_pinned:
-            mode_labels.append("مثبت" if pin_success else "تثبيت معلق/بدون صلاحية")
-        if use_forward_mode:
-            mode_labels.append("تحويل رسمي")
+            # معالجة التثبيت المستقلة
+            pin_success = False
+            if is_pinned:
+                try:
+                    await bot.pin_chat_message(
+                        chat_id=main_ch,
+                        message_id=sent_msg_id,
+                        disable_notification=is_silent,
+                    )
+                    pin_success = True
+                except TelegramBadRequest as pin_err:
+                    logger.warning("تعذر تثبيت رسالة التبليغ في القناة %s: %s", main_ch, pin_err)
 
-        action_desc = f"نشر تبليغ ({', '.join(mode_labels)})"
+            post_url = build_post_url(main_ch, main_username, sent_msg_id)
 
-        await log_admin_action(
-            admin_id=callback.from_user.id,
-            admin_name=callback.from_user.full_name,
-            action_type=action_desc,
-            details=f"القناة: {main_ch} | {content_summary}",
-        )
+            # صياغة وصف الحالة
+            mode_labels: list[str] = []
+            mode_labels.append("صامت" if is_silent else "مع إشعار")
+            if is_pinned:
+                mode_labels.append("مثبت" if pin_success else "تثبيت معلق/بدون صلاحية")
+            if use_forward_mode:
+                mode_labels.append("تحويل رسمي")
 
-        await state.clear()
+            action_desc = f"نشر تبليغ ({', '.join(mode_labels)})"
 
-        # شارة النجاح
-        badges: list[str] = []
-        badges.append("🔕 نُشر بصمت" if is_silent else "🔔 نُشر مع إشعار")
-        if is_pinned:
-            badges.append("📌 مثبت بالقناة" if pin_success else "⚠️ نُشر بدون تثبيت (تحقق من الصلاحية)")
-        if use_forward_mode:
-            badges.append("🔄 تحويل رسمي")
-
-        badge_line = " • ".join(badges)
-
-        success_text = (
-            f"✅ <b>تم نشر التبليغ بنجاح!</b>\n"
-            f"<b>الحالة:</b> {badge_line}\n"
-            "━━━━━━━━━━━━━━━━━━━━━\n"
-            f"• القناة: <code>{main_ch}</code>\n"
-            f"• رقم الرسالة: <code>#{sent_msg_id}</code>\n"
-            f"• المحتوى: <i>{html.escape(content_summary)}</i>\n\n"
-            f"🔗 <a href=\"{post_url}\">عرض المنشور في القناة الرئيسية</a>"
-        )
-
-        if callback.message and isinstance(callback.message, Message):
-            await callback.message.edit_text(
-                text=success_text,
-                reply_markup=broadcast_success_keyboard(post_url),
-                parse_mode="HTML",
-                disable_web_page_preview=False,
+            await log_admin_action(
+                admin_id=callback.from_user.id,
+                admin_name=callback.from_user.full_name,
+                action_type=action_desc,
+                details=f"القناة: {main_ch} | {content_summary}",
             )
 
-    except TelegramForbiddenError:
-        logger.error("Forbidden: bot cannot post in channel %s", main_ch)
-        await callback.answer("خطأ: البوت ليس مشرفاً في القناة أو ليس لديه صلاحية نشر الرسائل.", show_alert=True)
-    except TelegramBadRequest as e:
-        logger.error("Telegram error in broadcast: %s", e)
-        await callback.answer(f"خطأ من تيليجرام: {e.message}", show_alert=True)
-    except Exception as e:
-        logger.error("Unexpected error in broadcast: %s", e)
-        await callback.answer("حدث خطأ غير متوقع أثناء نشر التبليغ.", show_alert=True)
+            # شارة النجاح
+            badges: list[str] = []
+            badges.append("🔕 نُشر بصمت" if is_silent else "🔔 نُشر مع إشعار")
+            if is_pinned:
+                badges.append("📌 مثبت بالقناة" if pin_success else "⚠️ نُشر بدون تثبيت (تحقق من الصلاحية)")
+            if use_forward_mode:
+                badges.append("🔄 تحويل رسمي")
+
+            badge_line = " • ".join(badges)
+
+            success_text = (
+                f"✅ <b>تم نشر التبليغ بنجاح!</b>\n"
+                f"<b>الحالة:</b> {badge_line}\n"
+                "━━━━━━━━━━━━━━━━━━━━━\n"
+                f"• القناة: <code>{main_ch}</code>\n"
+                f"• رقم الرسالة: <code>#{sent_msg_id}</code>\n"
+                f"• المحتوى: <i>{html.escape(content_summary)}</i>\n\n"
+                f"🔗 <a href=\"{post_url}\">عرض المنشور في القناة الرئيسية</a>"
+            )
+
+            if callback.message and isinstance(callback.message, Message):
+                await callback.message.edit_text(
+                    text=success_text,
+                    reply_markup=broadcast_success_keyboard(post_url),
+                    parse_mode="HTML",
+                    disable_web_page_preview=False,
+                )
+
+        except TelegramForbiddenError:
+            logger.error("Forbidden: bot cannot post in channel %s", main_ch)
+            if callback.message and isinstance(callback.message, Message):
+                await callback.message.edit_text(
+                    "⚠️ خطأ: البوت ليس مشرفاً في القناة أو ليس لديه صلاحية نشر الرسائل.",
+                    reply_markup=cancel_admin_keyboard("panel"),
+                )
+        except TelegramBadRequest as e:
+            logger.error("Telegram error in broadcast: %s", e)
+            if callback.message and isinstance(callback.message, Message):
+                await callback.message.edit_text(
+                    f"⚠️ خطأ من تيليجرام: {html.escape(str(e.message))}",
+                    reply_markup=cancel_admin_keyboard("panel"),
+                    parse_mode="HTML",
+                )
+        except Exception as e:
+            logger.error("Unexpected error in broadcast: %s", e)
+            if callback.message and isinstance(callback.message, Message):
+                await callback.message.edit_text(
+                    "⚠️ حدث خطأ غير متوقع أثناء نشر التبليغ.",
+                    reply_markup=cancel_admin_keyboard("panel"),
+                )
+    finally:
+        _broadcasting_users.discard(user_id)
 
 
 @router.callback_query(BroadcastNav.filter(F.action == "cancel"))

@@ -18,6 +18,7 @@ from bot.states.exam_hub_states import ExamHubStates
 
 logger = logging.getLogger(__name__)
 router = Router(name="admin_exam_hub_router")
+_publishing_users: set[int] = set()
 
 HUB_TITLE = (
     "• <b>إدارة حزم وملخصات المد والفاينل</b>\n"
@@ -220,17 +221,25 @@ async def handle_all_eh_nav_callbacks(callback: CallbackQuery, state: FSMContext
         return
 
     if action == "sync":
-        await state.clear()
-        await callback.answer("⏳ جاري النشر والتحديث في القناة...")
-        res = await hub_service.sync_bundle_unified_post(bot, config.database_path, bundle_id, allow_initial_publish=True)
-        bundle = await hub_db.get_bundle(config.database_path, bundle_id)
-        if not bundle:
+        user_id = callback.from_user.id if callback.from_user else 0
+        if user_id in _publishing_users:
+            await callback.answer("⏳ عملية نشر/تحديث جارية بالفعل...")
             return
-        if res.caption_synced:
-            msg = "✅ <b>تم نشر/تحديث رسالة الحزمة في القناة بنجاح وتحديث روابط الكابشنات!</b>\n\n" + hub_service.render_bundle_admin_details(bundle)
-        else:
-            msg = f"⚠️ <b>تعذر النشر:</b> {html.escape(res.warning)}\n\n" + hub_service.render_bundle_admin_details(bundle)
-        await _show(callback, msg, bundle_menu_keyboard(bundle))
+        _publishing_users.add(user_id)
+        try:
+            await state.clear()
+            await callback.answer("⏳ جاري النشر والتحديث في القناة...")
+            res = await hub_service.sync_bundle_unified_post(bot, config.database_path, bundle_id, allow_initial_publish=True)
+            bundle = await hub_db.get_bundle(config.database_path, bundle_id)
+            if not bundle:
+                return
+            if res.caption_synced:
+                msg = "✅ <b>تم نشر/تحديث رسالة الحزمة في القناة بنجاح وتحديث روابط الكابشنات!</b>\n\n" + hub_service.render_bundle_admin_details(bundle)
+            else:
+                msg = f"⚠️ <b>تعذر النشر:</b> {html.escape(res.warning)}\n\n" + hub_service.render_bundle_admin_details(bundle)
+            await _show(callback, msg, bundle_menu_keyboard(bundle))
+        finally:
+            _publishing_users.discard(user_id)
         return
 
     if action == "replace":
@@ -715,66 +724,80 @@ async def receive_comprehensive_summary_file(message: Message, state: FSMContext
 @router.callback_query(StateFilter("*"), F.data.startswith("eh_file_act:"))
 async def process_comprehensive_file_action(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     if not await _allow_callback(callback): return
-    action_type = callback.data.split(":")[1]
-    data = await state.get_data()
-    bundle_id = int(data.get("bundle_id") or 0)
-    primary_subj_id = int(data.get("primary_subject_id") or 0)
-    shared_depts = list(data.get("shared_dept_ids") or [])
-    branch = str(data.get("branch") or "theory")
-    inc_indiv = int(data.get("include_individual") or 0)
-    cover_fid = str(data.get("cover_file_id") or "")
-    fid = str(data.get("temp_file_id") or "")
-    ctype = str(data.get("temp_content_type") or "document")
-    ready_url = str(data.get("temp_ready_url") or "")
-
-    target_sids = await _resolve_target_subject_ids(bundle_id, primary_subj_id, shared_depts)
-
-    if action_type == "draft":
-        from bot.services.import_engine.exam_hub import save_summary_as_draft_v2
-        await save_summary_as_draft_v2(
-            db_path=config.database_path, bundle_id=bundle_id, primary_subject_id=primary_subj_id,
-            target_subject_ids=target_sids, branch=branch, file_id=fid, content_type=ctype,
-            cover_file_id=cover_fid, ready_link=ready_url, include_individual=inc_indiv,
-            created_by=callback.from_user.id if callback.from_user else 0,
-        )
-        await state.clear()
-        bundle = await hub_db.get_bundle(config.database_path, bundle_id)
-        await callback.answer("تم الحفظ كمسودة بنجاح ✅")
-        if bundle:
-            await _show(
-                callback,
-                "✅ <b>تم حفظ الملخص كمسودة داخل الحزمة بنجاح!</b>\n"
-                "• <b>لم يتم نشر أي شيء في القناة.</b>\n"
-                "• سيتم نشر ملف الملخص بالقناة تلقائياً فور ضغطك على <b>«🚀 اعتماد ونشر / تحديث رسالة الحزمة بالقناة الآن»</b>:\n\n"
-                + hub_service.render_bundle_admin_details(bundle),
-                bundle_menu_keyboard(bundle),
-            )
+    user_id = callback.from_user.id if callback.from_user else 0
+    if user_id in _publishing_users:
+        await callback.answer("⏳ عملية نشر جارية بالفعل...")
         return
+    _publishing_users.add(user_id)
+    try:
+        action_type = callback.data.split(":")[1]
+        data = await state.get_data()
+        bundle_id = int(data.get("bundle_id") or 0)
+        primary_subj_id = int(data.get("primary_subject_id") or 0)
+        shared_depts = list(data.get("shared_dept_ids") or [])
+        branch = str(data.get("branch") or "theory")
+        inc_indiv = int(data.get("include_individual") or 0)
+        cover_fid = str(data.get("cover_file_id") or "")
+        fid = str(data.get("temp_file_id") or "")
+        ctype = str(data.get("temp_content_type") or "document")
+        ready_url = str(data.get("temp_ready_url") or "")
 
-    if action_type == "publish":
-        await callback.answer("⏳ جاري النشر في القناة الآن...")
-        files_list = [{"file_id": fid, "content_type": ctype}] if fid else []
-        try:
-            await hub_service.publish_comprehensive_summary_v2(
-                bot=bot, db_path=config.database_path, bundle_id=bundle_id,
-                primary_subject_id=primary_subj_id, target_subject_ids=target_sids,
-                branch=branch, files=files_list, cover_file_id=cover_fid,
-                ready_link=ready_url, include_individual=inc_indiv,
-                created_by=callback.from_user.id if callback.from_user else 0,
-            )
-        except Exception as e:
-            await callback.message.answer(f"❌ حدث خطأ أثناء النشر: {html.escape(str(e))}")
+        if not bundle_id or not primary_subj_id or (not fid and not ready_url):
+            await state.clear()
+            await callback.answer("انتهت جلسة الملف أو تم تنفيذه مسبقاً.", show_alert=True)
             return
-        await state.clear()
-        bundle = await hub_db.get_bundle(config.database_path, bundle_id)
-        if bundle:
-            await _show(
-                callback,
-                "🚀 <b>تم نشر ملف الملخص الشامل في القناة وتثبيته بالحزمة بنجاح!</b>\n\n"
-                + hub_service.render_bundle_admin_details(bundle),
-                bundle_menu_keyboard(bundle),
+
+        target_sids = await _resolve_target_subject_ids(bundle_id, primary_subj_id, shared_depts)
+
+        if action_type == "draft":
+            from bot.services.import_engine.exam_hub import save_summary_as_draft_v2
+            await state.clear()
+            await save_summary_as_draft_v2(
+                db_path=config.database_path, bundle_id=bundle_id, primary_subject_id=primary_subj_id,
+                target_subject_ids=target_sids, branch=branch, file_id=fid, content_type=ctype,
+                cover_file_id=cover_fid, ready_link=ready_url, include_individual=inc_indiv,
+                created_by=user_id,
             )
-        return
+            bundle = await hub_db.get_bundle(config.database_path, bundle_id)
+            await callback.answer("تم الحفظ كمسودة بنجاح ✅")
+            if bundle:
+                await _show(
+                    callback,
+                    "✅ <b>تم حفظ الملخص كمسودة داخل الحزمة بنجاح!</b>\n"
+                    "• <b>لم يتم نشر أي شيء في القناة.</b>\n"
+                    "• سيتم نشر ملف الملخص بالقناة تلقائياً فور ضغطك على <b>«🚀 اعتماد ونشر / تحديث رسالة الحزمة بالقناة الآن»</b>:\n\n"
+                    + hub_service.render_bundle_admin_details(bundle),
+                    bundle_menu_keyboard(bundle),
+                )
+            return
+
+        if action_type == "publish":
+            await state.clear()
+            await callback.answer("⏳ جاري النشر في القناة الآن...")
+            files_list = [{"file_id": fid, "content_type": ctype}] if fid else []
+            try:
+                await hub_service.publish_comprehensive_summary_v2(
+                    bot=bot, db_path=config.database_path, bundle_id=bundle_id,
+                    primary_subject_id=primary_subj_id, target_subject_ids=target_sids,
+                    branch=branch, files=files_list, cover_file_id=cover_fid,
+                    ready_link=ready_url, include_individual=inc_indiv,
+                    created_by=user_id,
+                )
+            except Exception as e:
+                if callback.message:
+                    await callback.message.answer(f"❌ حدث خطأ أثناء النشر: {html.escape(str(e))}")
+                return
+            bundle = await hub_db.get_bundle(config.database_path, bundle_id)
+            if bundle:
+                await _show(
+                    callback,
+                    "🚀 <b>تم نشر ملف الملخص الشامل في القناة وتثبيته بالحزمة بنجاح!</b>\n\n"
+                    + hub_service.render_bundle_admin_details(bundle),
+                    bundle_menu_keyboard(bundle),
+                )
+            return
+    finally:
+        _publishing_users.discard(user_id)
 
 async def _render_manage_summaries_list(callback: CallbackQuery, bundle_id: int) -> None:
     sums = await hub_db.get_bundle_summaries(config.database_path, bundle_id)
@@ -860,6 +883,7 @@ async def confirm_delete_bundle_permanently(callback: CallbackQuery, state: FSMC
 async def show_bank_hub_menu(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     if not await _allow_callback(callback): return
     await state.clear()
+    await callback.answer()
     
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="👁️ معاينة شكل رسالة البنك الآن", callback_data="eh_bank:preview")],
@@ -881,6 +905,7 @@ async def show_bank_hub_menu(callback: CallbackQuery, state: FSMContext, bot: Bo
 @router.callback_query(StateFilter("*"), F.data == "eh_bank:preview")
 async def preview_bank_hub_post(callback: CallbackQuery) -> None:
     if not await _allow_callback(callback): return
+    await callback.answer()
     bundles = await hub_db.get_all_published_bundles(config.database_path)
     text = hub_service.render_unified_bank_post(bundles)
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -892,9 +917,16 @@ async def preview_bank_hub_post(callback: CallbackQuery) -> None:
 @router.callback_query(StateFilter("*"), F.data == "eh_bank:sync_now")
 async def force_sync_bank_post(callback: CallbackQuery, bot: Bot) -> None:
     if not await _allow_callback(callback): return
-    await callback.answer("⏳ جاري تحديث الرسالة 1489 بالقناة...")
-    success = await hub_service.sync_exam_bank_post(bot, config.database_path)
-    if success:
-        await callback.answer("✅ تم تحديث رسالة بنك الملخصات (1489) بالقناة بنجاح!", show_alert=True)
-    else:
-        await callback.answer("⚠️ حدث خطأ أثناء التحديث، تأكد من صلاحيات البوت في القناة.", show_alert=True)
+    user_id = callback.from_user.id if callback.from_user else 0
+    if user_id in _publishing_users:
+        await callback.answer("⏳ عملية تحديث جارية بالفعل...")
+        return
+    _publishing_users.add(user_id)
+    try:
+        success = await hub_service.sync_exam_bank_post(bot, config.database_path)
+        if success:
+            await callback.answer("✅ تم تحديث رسالة بنك الملخصات (1489) بالقناة بنجاح!", show_alert=True)
+        else:
+            await callback.answer("⚠️ حدث خطأ أثناء التحديث، تأكد من صلاحيات البوت في القناة.", show_alert=True)
+    finally:
+        _publishing_users.discard(user_id)

@@ -133,7 +133,7 @@ def conflict_resolution_card_keyboard(conflict_id: int) -> InlineKeyboardMarkup:
                     callback_data=f"cres_skip_{conflict_id}",
                 ),
                 InlineKeyboardButton(
-                    text="❌ إلغاء وفض لاحقاً",
+                    text="❌ إلغاء وحل لاحقاً",
                     callback_data="cres_exit",
                 ),
             ],

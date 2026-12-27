@@ -28,12 +28,24 @@
 // ----------------------------------------------------------------------------
 
 const MAX_FILES_PER_RUN = 5;
+const MAX_ATTEMPTS_PER_RUN = 10;
 const SEND_DELAY_MS = 1200;
 const MAX_FILE_BYTES = 45 * 1024 * 1024; // 45 MB
 const MAX_CAPTION_LEN = 940; // أقل من 950 حرفاً
+const TELEGRAM_MAX_CAPTION_LEN = 1024; // الحد الأقصى الصارم لتيليجرام (UTF-16 code units)
 const MAX_CALLBACK_BYTES = 64;
 const SEEN_KEY_PREFIX = 'seen_';
+const FAIL_KEY_PREFIX = 'fail_';
 const LOCK_TIMEOUT_MS = 30000;
+const MAX_SHORTCUT_DEPTH = 3;
+const MAX_429_RETRIES_PER_REQUEST = 2;
+const MAX_RETRY_AFTER_SEC = 30;
+const FAIL_BASE_BACKOFF_SEC = 300; // 5 دقائق
+const FAIL_MAX_BACKOFF_SEC = 6 * 3600; // 6 ساعات
+const MAX_SEEN_KEYS = 3000;
+const PRUNE_TARGET_KEYS = 2500;
+const MAX_PROPS_BYTES = 400 * 1024; // حد أمان أقل من حصة 500KB في Apps Script
+const PRUNE_TARGET_BYTES = 340 * 1024;
 
 const COURSE_SUBJECT_MAP = Object.freeze({
   '887584999493': Object.freeze({ subjectId: 440, name: 'Data Structures' }),
@@ -154,6 +166,7 @@ function syncClassroomToTelegram() {
   try {
     const cfg = getRuntimeConfig_();
     const props = PropertiesService.getScriptProperties();
+    const allProps = props.getProperties() || {};
     const allItems = collectAllClassroomDriveFiles_();
 
     // ترتيب تصاعدي حسب وقت الإنشاء/التحديث لإرسال المحاضرات بالترتيب الزمني
@@ -164,44 +177,70 @@ function syncClassroomToTelegram() {
     const unseen = [];
     for (let i = 0; i < allItems.length; i++) {
       const item = allItems[i];
-      if (!isFileSeen_(props, item.driveFileId)) {
+      if (!isFileSeen_(allProps, item.driveFileId)) {
         unseen.push(item);
       }
     }
 
     if (unseen.length === 0) {
+      pruneOldPropertiesIfNeeded_(props, allProps);
       Logger.log('✅ لا توجد ملفات جديدة في Google Classroom.');
       return;
     }
 
-    Logger.log('📦 تم العثور على %s ملف(ات) جديد(ة). سيتم إرسال حتى %s في هذه الدورة.', unseen.length, MAX_FILES_PER_RUN);
+    Logger.log('📦 تم العثور على %s ملف(ات) جديد(ة). سيتم إرسال حتى %s في هذه الدورة (حد المحاولات: %s).', unseen.length, MAX_FILES_PER_RUN, MAX_ATTEMPTS_PER_RUN);
 
     let sentCount = 0;
     let failedCount = 0;
+    let attempts = 0;
+    let skippedBackoff = 0;
+    const nowSec = Math.floor(Date.now() / 1000);
 
-    for (let i = 0; i < unseen.length && sentCount < MAX_FILES_PER_RUN; i++) {
+    for (let i = 0; i < unseen.length && sentCount < MAX_FILES_PER_RUN && attempts < MAX_ATTEMPTS_PER_RUN; i++) {
       const item = unseen[i];
-      if (sentCount > 0) {
-        Utilities.sleep(SEND_DELAY_MS);
+      if (isInFailureBackoff_(allProps, item.driveFileId, nowSec)) {
+        skippedBackoff++;
+        continue;
       }
 
+      if (attempts > 0) {
+        Utilities.sleep(SEND_DELAY_MS);
+      }
+      attempts++;
+
       try {
-        const ok = processAndSendClassroomItem_(cfg, item);
-        if (ok) {
+        const result = processAndSendClassroomItem_(cfg, item);
+        if (result && result.ok) {
           // قاعدة أمان حرجة: لا يُسجَّل seen_ إلا بعد تأكيد HTTP 200 و ok === true من Telegram
-          markFileSeen_(props, item.driveFileId);
+          markFileSeen_(props, allProps, item.driveFileId);
+          clearFileFailure_(props, allProps, item.driveFileId);
           sentCount++;
+        } else if (result && result.rateLimited) {
+          failedCount++;
+          Logger.log('⏸️ تم إيقاف الدورة مؤقتاً بسبب Telegram 429 (retry_after=%ss) دون معاقبة الملف %s.', result.retryAfterSec || '?', item.driveFileId);
+          break;
         } else {
           failedCount++;
-          Logger.log('⚠️ تعذر إرسال الملف %s (%s) — لم يُسجل كـ seen_ لإعادة المحاولة لاحقاً.', item.fileName, item.driveFileId);
+          const backoffSec = recordFileFailure_(props, allProps, item.driveFileId, nowSec);
+          Logger.log('⚠️ تعذر إرسال الملف %s (%s) — لم يُسجل كـ seen_ (إعادة المحاولة بعد %ss).', item.fileName, item.driveFileId, backoffSec);
         }
       } catch (err) {
         failedCount++;
-        Logger.log('❌ خطأ أثناء معالجة الملف %s (%s): %s', item.fileName, item.driveFileId, err);
+        const backoffSec = recordFileFailure_(props, allProps, item.driveFileId, nowSec);
+        Logger.log('❌ خطأ أثناء معالجة الملف %s (%s): %s (إعادة المحاولة بعد %ss).', item.fileName, item.driveFileId, sanitizeError_(err, cfg.botToken), backoffSec);
       }
     }
 
-    Logger.log('🏁 انتهت الدورة: تم إرسال %s | فشل %s | المتبقي للدورات القادمة %s', sentCount, failedCount, Math.max(0, unseen.length - sentCount));
+    pruneOldPropertiesIfNeeded_(props, allProps);
+
+    Logger.log(
+      '🏁 انتهت الدورة: تم إرسال %s | محاولات %s | فشل %s | مؤجّل (backoff) %s | المتبقي للدورات القادمة %s',
+      sentCount,
+      attempts,
+      failedCount,
+      skippedBackoff,
+      Math.max(0, unseen.length - sentCount)
+    );
   } finally {
     lock.releaseLock();
   }
@@ -220,8 +259,9 @@ function seedExistingFiles() {
 
   try {
     const props = PropertiesService.getScriptProperties();
+    const allProps = props.getProperties() || {};
     const allItems = collectAllClassroomDriveFiles_();
-    const nowIso = new Date().toISOString();
+    const nowEpochStr = getEpochSecondsString_();
 
     let newlySeeded = 0;
     let alreadySeen = 0;
@@ -230,11 +270,13 @@ function seedExistingFiles() {
 
     for (let i = 0; i < allItems.length; i++) {
       const fileId = allItems[i].driveFileId;
-      if (isFileSeen_(props, fileId)) {
+      if (isFileSeen_(allProps, fileId)) {
         alreadySeen++;
         continue;
       }
-      batch[SEEN_KEY_PREFIX + fileId] = nowIso;
+      const key = SEEN_KEY_PREFIX + fileId;
+      batch[key] = nowEpochStr;
+      allProps[key] = nowEpochStr;
       batchSize++;
       newlySeeded++;
 
@@ -250,6 +292,8 @@ function seedExistingFiles() {
     if (batchSize > 0) {
       props.setProperties(batch, false);
     }
+
+    pruneOldPropertiesIfNeeded_(props, allProps);
 
     Logger.log(
       '🌱 اكتملت التهيئة المبدئية (seedExistingFiles): إجمالي الملفات %s | تم تسجيل %s كقديم | مسجل مسبقاً %s.',
@@ -269,40 +313,53 @@ function seedExistingFiles() {
  * @param {boolean} [markAsSeen=false] - مرّر true فقط إذا أردت تسجيله كـ seen_ بعد الاختبار.
  */
 function testSendLatestOne(markAsSeen) {
-  const shouldMark = markAsSeen === true;
-  const cfg = getRuntimeConfig_();
-  const props = PropertiesService.getScriptProperties();
-  const allItems = collectAllClassroomDriveFiles_();
-
-  if (allItems.length === 0) {
-    Logger.log('⚠️ لم يتم العثور على أي مرفقات Drive في الصفوف الستة.');
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_TIMEOUT_MS)) {
+    Logger.log('⏳ يوجد تشغيل آخر قيد التنفيذ حالياً؛ تم تخطي testSendLatestOne لمنع التكرار.');
     return;
   }
 
-  // الأحدث أولاً
-  allItems.sort(function (a, b) {
-    return b.timestampMs - a.timestampMs;
-  });
+  try {
+    const shouldMark = markAsSeen === true;
+    const cfg = getRuntimeConfig_();
+    const props = PropertiesService.getScriptProperties();
+    const allItems = collectAllClassroomDriveFiles_();
 
-  const latest = allItems[0];
-  Logger.log(
-    '🧪 اختبار إرسال أحدث ملف: [%s] %s (driveFileId=%s, source=%s)',
-    latest.subjectName,
-    latest.fileName,
-    latest.driveFileId,
-    latest.sourceType
-  );
-
-  const ok = processAndSendClassroomItem_(cfg, latest);
-  if (ok) {
-    if (shouldMark) {
-      markFileSeen_(props, latest.driveFileId);
-      Logger.log('✅ نجح الإرسال الاختباري وتم تسجيل seen_%s.', latest.driveFileId);
-    } else {
-      Logger.log('✅ نجح الإرسال الاختباري (لم يُسجّل كـ seen_ لسهولة إعادة الاختبار).');
+    if (allItems.length === 0) {
+      Logger.log('⚠️ لم يتم العثور على أي مرفقات Drive في الصفوف الستة.');
+      return;
     }
-  } else {
-    Logger.log('❌ فشل الإرسال الاختباري للملف %s.', latest.fileName);
+
+    // الأحدث أولاً
+    allItems.sort(function (a, b) {
+      return b.timestampMs - a.timestampMs;
+    });
+
+    const latest = allItems[0];
+    Logger.log(
+      '🧪 اختبار إرسال أحدث ملف: [%s] %s (driveFileId=%s, source=%s)',
+      latest.subjectName,
+      latest.fileName,
+      latest.driveFileId,
+      latest.sourceType
+    );
+
+    const result = processAndSendClassroomItem_(cfg, latest);
+    if (result && result.ok) {
+      if (shouldMark) {
+        const allProps = props.getProperties() || {};
+        markFileSeen_(props, allProps, latest.driveFileId);
+        clearFileFailure_(props, allProps, latest.driveFileId);
+        pruneOldPropertiesIfNeeded_(props, allProps);
+        Logger.log('✅ نجح الإرسال الاختباري وتم تسجيل seen_%s.', latest.driveFileId);
+      } else {
+        Logger.log('✅ نجح الإرسال الاختباري (لم يُسجّل كـ seen_ لسهولة إعادة الاختبار).');
+      }
+    } else {
+      Logger.log('❌ فشل الإرسال الاختباري للملف %s.', latest.fileName);
+    }
+  } finally {
+    lock.releaseLock();
   }
 }
 
@@ -390,6 +447,14 @@ function listPaginated_(fetcherFn, listKey) {
     guard++;
   } while (pageToken && guard < 20);
 
+  if (pageToken) {
+    Logger.log(
+      '⚠️ تحذير: توقفت عملية جلب الصفحات لـ %s عند الحد الأقصى (%s صفحة) مع بقاء nextPageToken — قد توجد عناصر لم تُجلب.',
+      listKey,
+      guard
+    );
+  }
+
   return collected;
 }
 
@@ -460,10 +525,16 @@ function extractDriveMaterialsFromPosts_(posts, courseId, subjectMeta, sourceTyp
  */
 function processAndSendClassroomItem_(cfg, item) {
   let driveFile;
+  let mimeType;
+  let realFileName;
   try {
     driveFile = DriveApp.getFileById(item.driveFileId);
+    // فحص نوع الملف (mimeType) أولاً قبل getSize() لأن Docs/Slides تعيد حجماً 0
+    mimeType = String(driveFile.getMimeType() || '').trim();
+    realFileName = String(driveFile.getName() || item.fileName || 'file').trim();
+    item.fileName = realFileName;
   } catch (err) {
-    Logger.log('⚠️ تعذر فتح الملف من Drive (%s): %s', item.driveFileId, err);
+    Logger.log('⚠️ تعذر فتح الملف من Drive (%s): %s', item.driveFileId, sanitizeError_(err, cfg.botToken));
     return sendLinkOnlyNotice_(
       cfg,
       item,
@@ -471,17 +542,42 @@ function processAndSendClassroomItem_(cfg, item) {
     );
   }
 
-  // فحص نوع الملف (mimeType) أولاً قبل getSize() لأن Docs/Slides تعيد حجماً 0
-  let mimeType = String(driveFile.getMimeType() || '').trim();
-  const realFileName = String(driveFile.getName() || item.fileName || 'file').trim();
-  item.fileName = realFileName;
+  // حل اختصار Drive إن وُجد (بحد أقصى MAX_SHORTCUT_DEPTH قفزات ومع منع الحلقات)
+  if (mimeType === GOOGLE_MIME_SHORTCUT) {
+    const visitedIds = {};
+    visitedIds[String(item.driveFileId)] = true;
+    let depth = 0;
 
-  // حل اختصار Drive إن وُجد
-  if (mimeType === GOOGLE_MIME_SHORTCUT && typeof driveFile.getTargetId === 'function') {
-    const targetId = driveFile.getTargetId();
-    if (targetId) {
-      driveFile = DriveApp.getFileById(targetId);
-      mimeType = String(driveFile.getMimeType() || '').trim();
+    try {
+      while (mimeType === GOOGLE_MIME_SHORTCUT && depth < MAX_SHORTCUT_DEPTH) {
+        if (typeof driveFile.getTargetId !== 'function') {
+          throw new Error('Drive shortcut does not expose getTargetId()');
+        }
+        const targetId = String(driveFile.getTargetId() || '').trim();
+        if (!targetId) {
+          throw new Error('Shortcut has empty targetId');
+        }
+        if (visitedIds[targetId]) {
+          throw new Error('Shortcut cycle detected at ' + targetId);
+        }
+        visitedIds[targetId] = true;
+        driveFile = DriveApp.getFileById(targetId);
+        mimeType = String(driveFile.getMimeType() || '').trim();
+        realFileName = String(driveFile.getName() || realFileName || 'file').trim();
+        item.fileName = realFileName;
+        depth++;
+      }
+
+      if (mimeType === GOOGLE_MIME_SHORTCUT) {
+        throw new Error('Shortcut exceeded max resolution depth (' + MAX_SHORTCUT_DEPTH + ')');
+      }
+    } catch (err) {
+      Logger.log('⚠️ تعذر حل اختصار Drive (%s): %s', item.driveFileId, sanitizeError_(err, cfg.botToken));
+      return sendLinkOnlyNotice_(
+        cfg,
+        item,
+        '⚠️ <b>تعذر فتح اختصار Google Drive تلقائياً</b> (الهدف غير متاح أو يحتاج صلاحية وصول).'
+      );
     }
   }
 
@@ -495,16 +591,29 @@ function processAndSendClassroomItem_(cfg, item) {
   let uploadBlob = null;
 
   if (mimeType === GOOGLE_MIME_SLIDES || mimeType === GOOGLE_MIME_DOCS) {
-    const pdfBlob = driveFile.getAs('application/pdf');
-    const pdfName = ensurePdfExtension_(realFileName);
-    pdfBlob.setName(pdfName);
+    try {
+      const pdfBlob = driveFile.getAs('application/pdf');
+      const pdfName = ensurePdfExtension_(realFileName);
+      pdfBlob.setName(pdfName);
 
-    const convertedBytes = pdfBlob.getBytes().length;
-    if (convertedBytes >= MAX_FILE_BYTES) {
-      const sizeMb = (convertedBytes / (1024 * 1024)).toFixed(1);
-      return sendOversizedNotice_(cfg, item, sizeMb);
+      const convertedBytes = pdfBlob.getBytes().length;
+      if (convertedBytes >= MAX_FILE_BYTES) {
+        const sizeMb = (convertedBytes / (1024 * 1024)).toFixed(1);
+        return sendOversizedNotice_(cfg, item, sizeMb);
+      }
+      uploadBlob = pdfBlob;
+    } catch (err) {
+      const safeErr = sanitizeError_(err, cfg.botToken);
+      Logger.log('⚠️ تعذر تحويل ملف Google Workspace (%s) إلى PDF: %s', item.driveFileId, safeErr);
+      if (/size|large|exceed|limit|memory|too\s+big/i.test(safeErr)) {
+        return sendOversizedNotice_(cfg, item, '>45');
+      }
+      return sendLinkOnlyNotice_(
+        cfg,
+        item,
+        '⚠️ <b>تعذر تحويل ملف Google Workspace إلى PDF تلقائياً</b> — راجعه عبر رابط Drive.'
+      );
     }
-    uploadBlob = pdfBlob;
   } else if (mimeType.indexOf('application/vnd.google-apps.') === 0) {
     // أنواع Google Workspace أخرى غير قابلة للرفع المباشر كملف (مثل Forms)
     return sendLinkOnlyNotice_(
@@ -533,7 +642,16 @@ function processAndSendClassroomItem_(cfg, item) {
   const replyMarkup = buildReviewKeyboard_(item.subjectId, kindCode, lectureNum, h12);
   const caption = buildReviewCaption_(item, kindCode, lectureNum);
 
-  return sendTelegramDocument_(cfg, uploadBlob, caption, replyMarkup);
+  const sendResult = sendTelegramDocument_(cfg, uploadBlob, caption, replyMarkup);
+  if (!sendResult.ok && !sendResult.rateLimited && /caption\s*(?:is\s*)?too\s+long/i.test(sendResult.errorDescription || '')) {
+    Logger.log('⚠️ Telegram رفض طول الكابشن للملف %s — سيتم الإرسال كإشعار رابط نصي آمن.', item.driveFileId);
+    return sendLinkOnlyNotice_(
+      cfg,
+      item,
+      '📥 <b>ملف جديد من Google Classroom</b> (تعذر إرفاق الكابشن لتجاوز الحد المسموح).'
+    );
+  }
+  return sendResult;
 }
 
 // ----------------------------------------------------------------------------
@@ -831,40 +949,74 @@ function escapeHtml_(text) {
 
 function truncateText_(text, maxLen) {
   const str = String(text || '');
+  if (maxLen <= 0) {
+    return '';
+  }
   if (str.length <= maxLen) {
     return str;
   }
-  return str.slice(0, Math.max(1, maxLen - 1)) + '…';
+  let cut = Math.max(1, maxLen - 1);
+  // تجنب قطع زوج بدائل UTF-16 (surrogate pair)
+  const prevCode = str.charCodeAt(cut - 1);
+  if (prevCode >= 0xD800 && prevCode <= 0xDBFF) {
+    cut = Math.max(0, cut - 1);
+  }
+  return str.slice(0, cut) + '…';
 }
 
 function buildReviewCaption_(item, kindCode, lectureNum) {
   const kindLabel = KIND_LABELS[kindCode] || KIND_LABELS.l;
-  const titlePreview = item.postTitle ? truncateText_(item.postTitle, 220) : 'بدون عنوان';
-  const filePreview = truncateText_(item.fileName, 160);
+  const rawTitle = item.postTitle ? String(item.postTitle) : 'بدون عنوان';
+  const rawFile = String(item.fileName || 'file');
+  const rawSubject = String(item.subjectName || '');
+  const rawSource = String(item.sourceType || '');
+  const rawUrl = String(item.driveUrl || '');
 
-  const lines = [
-    '📥 <b>ملف جديد من Google Classroom</b>',
-    '• المادة: <b>' + escapeHtml_(item.subjectName) + '</b>',
-    '• التخمين: <b>' + escapeHtml_(kindLabel) + ' #' + lectureNum + '</b>',
-    '• المصدر: ' + escapeHtml_(item.sourceType),
-    '• العنوان: ' + escapeHtml_(titlePreview),
-    '• الملف: <code>' + escapeHtml_(filePreview) + '</code>',
-    '🔗 <a href="' + escapeHtml_(item.driveUrl) + '">فتح في Google Drive</a>',
+  function render_(subjectLimit, sourceLimit, titleLimit, fileLimit, includeLink) {
+    const lines = [
+      '📥 <b>ملف جديد من Google Classroom</b>',
+      '• المادة: <b>' + escapeHtml_(truncateText_(rawSubject, subjectLimit)) + '</b>',
+      '• التخمين: <b>' + escapeHtml_(kindLabel) + ' #' + lectureNum + '</b>',
+      '• المصدر: ' + escapeHtml_(truncateText_(rawSource, sourceLimit)),
+    ];
+    if (titleLimit > 0) {
+      lines.push('• العنوان: ' + escapeHtml_(truncateText_(rawTitle, titleLimit)));
+    }
+    if (fileLimit > 0) {
+      lines.push('• الملف: <code>' + escapeHtml_(truncateText_(rawFile, fileLimit)) + '</code>');
+    }
+    if (includeLink && rawUrl) {
+      lines.push('🔗 <a href="' + escapeHtml_(rawUrl) + '">فتح في Google Drive</a>');
+    }
+    return lines.join('\n');
+  }
+
+  // تقليص النص الخام قبل escapeHtml_ للحفاظ على سلامة كيانات ووسوم HTML
+  const presets = [
+    [120, 80, 220, 160, true],
+    [120, 80, 80, 160, true],
+    [100, 60, 80, 60, true],
+    [60, 40, 40, 40, true],
+    [40, 25, 0, 25, true],
+    [40, 25, 0, 25, false],
+    [20, 15, 0, 0, false],
   ];
 
-  let caption = lines.join('\n');
-  if (caption.length > MAX_CAPTION_LEN) {
-    // تقصير العنوان أولاً للحفاظ على سلامة وسوم HTML
-    const shorterTitle = truncateText_(item.postTitle || 'بدون عنوان', 80);
-    lines[4] = '• العنوان: ' + escapeHtml_(shorterTitle);
-    caption = lines.join('\n');
+  let caption = '';
+  for (let i = 0; i < presets.length; i++) {
+    const p = presets[i];
+    caption = render_(p[0], p[1], p[2], p[3], p[4]);
+    if (caption.length <= MAX_CAPTION_LEN) {
+      return caption;
+    }
+    if (i >= 3 && caption.length <= TELEGRAM_MAX_CAPTION_LEN) {
+      return caption;
+    }
   }
-  if (caption.length > MAX_CAPTION_LEN) {
-    const shorterFile = truncateText_(item.fileName, 60);
-    lines[5] = '• الملف: <code>' + escapeHtml_(shorterFile) + '</code>';
-    caption = lines.join('\n');
-  }
-  return caption;
+
+  return caption.length <= TELEGRAM_MAX_CAPTION_LEN
+    ? caption
+    : '📥 <b>ملف جديد من Google Classroom</b>';
 }
 
 function buildGradeAlertMessage_(item) {
@@ -920,13 +1072,11 @@ function sendTelegramDocument_(cfg, fileBlob, captionHtml, replyMarkup) {
     reply_markup: JSON.stringify(replyMarkup),
   };
 
-  const response = UrlFetchApp.fetch(url, {
+  return fetchTelegramWithRetry_(cfg, url, {
     method: 'post',
     payload: payload,
     muteHttpExceptions: true,
-  });
-
-  return isTelegramSuccessResponse_(response, 'sendDocument');
+  }, 'sendDocument');
 }
 
 function sendTelegramMessage_(cfg, textHtml) {
@@ -938,48 +1088,261 @@ function sendTelegramMessage_(cfg, textHtml) {
     disable_web_page_preview: true,
   };
 
-  const response = UrlFetchApp.fetch(url, {
+  return fetchTelegramWithRetry_(cfg, url, {
     method: 'post',
     contentType: 'application/json',
     payload: JSON.stringify(payload),
     muteHttpExceptions: true,
-  });
-
-  return isTelegramSuccessResponse_(response, 'sendMessage');
+  }, 'sendMessage');
 }
 
-function isTelegramSuccessResponse_(response, methodName) {
+function fetchTelegramWithRetry_(cfg, url, options, methodName) {
+  let lastResult = { ok: false, statusCode: 0, rateLimited: false, retryAfterSec: 0, errorDescription: 'unknown error' };
+
+  for (let attempt = 0; attempt <= MAX_429_RETRIES_PER_REQUEST; attempt++) {
+    let response;
+    try {
+      response = UrlFetchApp.fetch(url, options);
+    } catch (err) {
+      const safeErr = sanitizeError_(err, cfg.botToken);
+      Logger.log('❌ خطأ شبكة أثناء استدعاء Telegram %s: %s', methodName, safeErr);
+      return { ok: false, statusCode: 0, rateLimited: false, retryAfterSec: 0, errorDescription: safeErr };
+    }
+
+    lastResult = isTelegramSuccessResponse_(response, methodName, cfg.botToken);
+    if (lastResult.ok || !lastResult.rateLimited) {
+      return lastResult;
+    }
+
+    const retryAfterSec = Number(lastResult.retryAfterSec || 0);
+    if (attempt < MAX_429_RETRIES_PER_REQUEST && retryAfterSec > 0 && retryAfterSec <= MAX_RETRY_AFTER_SEC) {
+      Logger.log('⏳ Telegram %s أعاد 429 — انتظار %ss ثم إعادة المحاولة (%s/%s).', methodName, retryAfterSec, attempt + 1, MAX_429_RETRIES_PER_REQUEST);
+      Utilities.sleep(Math.ceil(retryAfterSec * 1000));
+      continue;
+    }
+
+    return lastResult;
+  }
+
+  return lastResult;
+}
+
+function isTelegramSuccessResponse_(response, methodName, botToken) {
   const statusCode = response.getResponseCode();
   const bodyText = response.getContentText();
+  const safeBody = sanitizeError_(bodyText, botToken);
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch (err) {
+    if (statusCode === 200) {
+      Logger.log('❌ تعذر تحليل استجابة Telegram %s: %s', methodName, sanitizeError_(err, botToken));
+      return { ok: false, statusCode: statusCode, rateLimited: false, retryAfterSec: 0, errorDescription: 'invalid json' };
+    }
+  }
+
+  if (statusCode === 429) {
+    const retryAfterRaw = parsed && parsed.parameters ? Number(parsed.parameters.retry_after || 0) : 0;
+    const retryAfterSec = !isNaN(retryAfterRaw) && retryAfterRaw > 0 ? retryAfterRaw : 5;
+    Logger.log('⚠️ Telegram %s أعاد HTTP 429 (retry_after=%ss): %s', methodName, retryAfterSec, safeBody);
+    return {
+      ok: false,
+      statusCode: 429,
+      rateLimited: true,
+      retryAfterSec: retryAfterSec,
+      errorDescription: sanitizeError_((parsed && parsed.description) || safeBody, botToken),
+    };
+  }
 
   if (statusCode !== 200) {
-    Logger.log('❌ Telegram %s أعاد HTTP %s: %s', methodName, statusCode, bodyText);
-    return false;
+    Logger.log('❌ Telegram %s أعاد HTTP %s: %s', methodName, statusCode, safeBody);
+    return {
+      ok: false,
+      statusCode: statusCode,
+      rateLimited: false,
+      retryAfterSec: 0,
+      errorDescription: sanitizeError_((parsed && parsed.description) || safeBody, botToken),
+    };
   }
 
-  try {
-    const parsed = JSON.parse(bodyText);
-    if (parsed && parsed.ok === true) {
-      return true;
+  if (parsed && parsed.ok === true) {
+    return { ok: true, statusCode: 200, rateLimited: false, retryAfterSec: 0, errorDescription: '' };
+  }
+
+  Logger.log('❌ Telegram %s أعاد ok !== true: %s', methodName, safeBody);
+  return {
+    ok: false,
+    statusCode: statusCode,
+    rateLimited: false,
+    retryAfterSec: 0,
+    errorDescription: sanitizeError_((parsed && parsed.description) || safeBody, botToken),
+  };
+}
+
+function sanitizeError_(errOrText, botToken) {
+  let msg = String(errOrText && errOrText.message ? errOrText.message : (errOrText || ''));
+  if (botToken) {
+    const tokenStr = String(botToken);
+    msg = msg.split(tokenStr).join('[REDACTED_TOKEN]');
+    try {
+      const encoded = encodeURIComponent(tokenStr);
+      if (encoded !== tokenStr) {
+        msg = msg.split(encoded).join('[REDACTED_TOKEN]');
+      }
+    } catch (e) {
+      // ignore encodeURIComponent edge cases
     }
-    Logger.log('❌ Telegram %s أعاد ok !== true: %s', methodName, bodyText);
-    return false;
-  } catch (err) {
-    Logger.log('❌ تعذر تحليل استجابة Telegram %s: %s', methodName, err);
-    return false;
+  }
+  return msg.replace(/\b\d{6,15}:[A-Za-z0-9_-]{20,}\b/g, '[REDACTED_TOKEN]');
+}
+
+// ----------------------------------------------------------------------------
+// 10. أدوات مساعدة للمفاتيح والامتدادات وإدارة حصة PropertiesService
+// ----------------------------------------------------------------------------
+
+function getEpochSecondsString_() {
+  return String(Math.floor(Date.now() / 1000));
+}
+
+function parseSeenTimestampSec_(rawValue) {
+  const val = String(rawValue || '').trim();
+  if (/^\d+$/.test(val)) {
+    const num = parseInt(val, 10);
+    return isNaN(num) ? 0 : num;
+  }
+  const ms = Date.parse(val);
+  return isNaN(ms) ? 0 : Math.floor(ms / 1000);
+}
+
+function utf8ByteLength_(text) {
+  const str = String(text || '');
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xD800 && code <= 0xDBFF) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function isFileSeen_(seenMap, driveFileId) {
+  return Object.prototype.hasOwnProperty.call(seenMap, SEEN_KEY_PREFIX + driveFileId);
+}
+
+function markFileSeen_(props, seenMap, driveFileId) {
+  const key = SEEN_KEY_PREFIX + driveFileId;
+  const val = getEpochSecondsString_();
+  props.setProperty(key, val);
+  seenMap[key] = val;
+}
+
+function getFailState_(allProps, driveFileId) {
+  const raw = allProps[FAIL_KEY_PREFIX + driveFileId];
+  if (!raw) {
+    return { count: 0, nextRetrySec: 0 };
+  }
+  const parts = String(raw).split(':');
+  const count = parseInt(parts[0], 10);
+  const nextRetrySec = parseInt(parts[1], 10);
+  return {
+    count: isNaN(count) || count < 0 ? 0 : count,
+    nextRetrySec: isNaN(nextRetrySec) || nextRetrySec < 0 ? 0 : nextRetrySec,
+  };
+}
+
+function isInFailureBackoff_(allProps, driveFileId, nowSec) {
+  const state = getFailState_(allProps, driveFileId);
+  return state.nextRetrySec > nowSec;
+}
+
+function recordFileFailure_(props, allProps, driveFileId, nowSec) {
+  const key = FAIL_KEY_PREFIX + driveFileId;
+  const prev = getFailState_(allProps, driveFileId);
+  const nextCount = prev.count + 1;
+  const delaySec = Math.min(FAIL_MAX_BACKOFF_SEC, FAIL_BASE_BACKOFF_SEC * Math.pow(2, Math.min(nextCount - 1, 8)));
+  const val = nextCount + ':' + (nowSec + delaySec);
+  props.setProperty(key, val);
+  allProps[key] = val;
+  return delaySec;
+}
+
+function clearFileFailure_(props, allProps, driveFileId) {
+  const key = FAIL_KEY_PREFIX + driveFileId;
+  if (Object.prototype.hasOwnProperty.call(allProps, key)) {
+    props.deleteProperty(key);
+    delete allProps[key];
   }
 }
 
-// ----------------------------------------------------------------------------
-// 10. أدوات مساعدة للمفاتيح والامتدادات
-// ----------------------------------------------------------------------------
+function pruneOldPropertiesIfNeeded_(props, allProps) {
+  const keys = Object.keys(allProps);
+  const seenEntries = [];
+  let totalBytes = 0;
 
-function isFileSeen_(props, driveFileId) {
-  return props.getProperty(SEEN_KEY_PREFIX + driveFileId) !== null;
-}
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const v = String(allProps[k] || '');
+    const entryBytes = utf8ByteLength_(k) + utf8ByteLength_(v);
+    totalBytes += entryBytes;
 
-function markFileSeen_(props, driveFileId) {
-  props.setProperty(SEEN_KEY_PREFIX + driveFileId, new Date().toISOString());
+    if (k.indexOf(SEEN_KEY_PREFIX) === 0) {
+      seenEntries.push({ key: k, ts: parseSeenTimestampSec_(v), bytes: entryBytes });
+    }
+  }
+
+  if (seenEntries.length <= MAX_SEEN_KEYS && totalBytes <= MAX_PROPS_BYTES) {
+    return 0;
+  }
+
+  // إزالة مفاتيح fail_ الخاصة بملفات أصبحت seen_ بالفعل لتقليص الاستهلاك أولاً
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k.indexOf(FAIL_KEY_PREFIX) === 0) {
+      const fileId = k.slice(FAIL_KEY_PREFIX.length);
+      if (Object.prototype.hasOwnProperty.call(allProps, SEEN_KEY_PREFIX + fileId)) {
+        const removedBytes = utf8ByteLength_(k) + utf8ByteLength_(allProps[k]);
+        props.deleteProperty(k);
+        delete allProps[k];
+        totalBytes -= removedBytes;
+      }
+    }
+  }
+
+  // فرز الأقدم أولاً
+  seenEntries.sort(function (a, b) {
+    if (a.ts !== b.ts) {
+      return a.ts - b.ts;
+    }
+    return a.key < b.key ? -1 : (a.key > b.key ? 1 : 0);
+  });
+
+  let pruned = 0;
+  let remainingSeen = seenEntries.length;
+  for (let i = 0; i < seenEntries.length; i++) {
+    if (remainingSeen <= PRUNE_TARGET_KEYS && totalBytes <= PRUNE_TARGET_BYTES) {
+      break;
+    }
+    const entry = seenEntries[i];
+    props.deleteProperty(entry.key);
+    delete allProps[entry.key];
+    totalBytes -= entry.bytes;
+    remainingSeen--;
+    pruned++;
+  }
+
+  if (pruned > 0) {
+    Logger.log('🧹 تم تقليم %s مفتاح seen_ قديم للحفاظ على حصة PropertiesService (المتبقي: %s | الحجم التقريبي: %s بايت).', pruned, remainingSeen, totalBytes);
+  }
+  return pruned;
 }
 
 function ensurePdfExtension_(fileName) {

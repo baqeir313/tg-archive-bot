@@ -34,6 +34,32 @@ def get_super_admin_id() -> Optional[int]:
     return None
 
 
+def _escape_and_fit(raw: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    escaped = html.escape(raw)
+    if len(escaped) <= max_len:
+        return escaped
+    out = escaped[:max_len]
+    last_amp = out.rfind("&")
+    if last_amp != -1 and ";" not in out[last_amp:]:
+        out = out[:last_amp]
+    return out
+
+
+def _truncate_escaped_tail(escaped: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(escaped) <= max_len:
+        return escaped
+    tail = escaped[-max_len:]
+    semi_idx = tail.find(";")
+    amp_idx = tail.find("&")
+    if semi_idx != -1 and semi_idx < 10 and (amp_idx == -1 or semi_idx < amp_idx):
+        tail = tail[semi_idx + 1:]
+    return tail
+
+
 async def notify_super_admin_critical_error(
     bot: Bot,
     exception: Exception,
@@ -62,24 +88,30 @@ async def notify_super_admin_critical_error(
             update_dump = f"Callback: {update.callback_query.data}"
 
         if user:
-            safe_name = html.escape(user.full_name or "بدون اسم")
-            safe_username = html.escape(user.username or "none")
+            safe_name = _escape_and_fit(user.full_name or "بدون اسم", 200)
+            safe_username = _escape_and_fit(user.username or "none", 64)
             user_info = f"{safe_name} (@{safe_username}) [<code>{user.id}</code>]"
 
-    error_name = html.escape(exception.__class__.__name__)
-    error_msg = html.escape(str(exception)[:300])
+    error_name = _escape_and_fit(exception.__class__.__name__, 150)
+    error_msg = _escape_and_fit(str(exception)[:300], 600)
+    safe_update = _escape_and_fit(update_dump[:100], 200)
 
-    alert_text = (
+    max_alert_len = 4000
+    header = (
         "🚨 <b>تقرير خطأ برمجي حرج (System Exception):</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
         f"• رقم المتابعة: <code>{fingerprint}</code>\n"
         f"• نوع الاستثناء: <code>{error_name}</code>\n"
         f"• رسالة الخطأ: <i>{error_msg}</i>\n"
         f"• المستخدم: {user_info}\n"
-        f"• الحدث: <code>{html.escape(update_dump[:100])}</code>\n"
+        f"• الحدث: <code>{safe_update}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
-        f"<pre><code class=\"language-python\">{html.escape(truncated_tb)}</code></pre>"
     )
+    pre_open = '<pre><code class="language-python">'
+    pre_close = "</code></pre>"
+    tb_budget = max(0, max_alert_len - len(header) - len(pre_open) - len(pre_close))
+    safe_tb = _truncate_escaped_tail(html.escape(truncated_tb), tb_budget)
+    alert_text = f"{header}{pre_open}{safe_tb}{pre_close}"
 
     try:
         await bot.send_message(

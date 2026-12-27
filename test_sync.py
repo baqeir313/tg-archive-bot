@@ -26,4 +26,21 @@ async def main():
     await bot.session.close()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Live sync diagnostic script (contacts Telegram and mutates production data)."
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Explicitly allow contacting Telegram and mutating production data.",
+    )
+    args = parser.parse_args()
+    if not args.live:
+        print(
+            "[DRY-RUN] test_sync.py contacts Telegram and mutates production data. "
+            "Re-run with --live to execute."
+        )
+    else:
+        asyncio.run(main())

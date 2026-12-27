@@ -580,7 +580,7 @@ def format_conflict_card_text(comp: ConflictComparison) -> str:
         f"📌 <b>النوع والتسلسل:</b> {kind_str} #{comp.item_number}",
         "━━━━━━━━━━━━━━━━━━━━━",
         "<b>1. العنصر القديم الموجود مسبقاً:</b>",
-        f"• الرابط: <a href=\"{comp.existing_url or 'https://t.me'}\">فتح المنشور السابق ↗️</a>",
+        f"• الرابط: <a href=\"{html.escape(str(comp.existing_url or 'https://t.me'), quote=True)}\">فتح المنشور السابق ↗️</a>",
     ]
 
     if comp.existing_title:
@@ -589,7 +589,7 @@ def format_conflict_card_text(comp: ConflictComparison) -> str:
     lines.extend([
         "",
         "<b>2. العنصر الجديد الوارد في الأرشيف:</b>",
-        f"• الرابط: <a href=\"{comp.candidate_url or 'https://t.me'}\">فتح الرابط الوارد ↗️</a>",
+        f"• الرابط: <a href=\"{html.escape(str(comp.candidate_url or 'https://t.me'), quote=True)}\">فتح الرابط الوارد ↗️</a>",
     ])
 
     if comp.candidate_title:

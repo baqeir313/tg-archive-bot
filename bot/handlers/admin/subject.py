@@ -775,7 +775,7 @@ async def cb_sync_subj_index(callback: CallbackQuery, callback_data: AdminNav, b
         url = await index_manager.update_subject_index(bot, callback_data.subject_id)
         if url and isinstance(callback.message, Message):
             await callback.message.answer(
-                f"✅ تم تحديث فهرس المادة بنجاح.\n🔗 الرابط:\n<code>{url}</code>",
+                f"✅ تم تحديث فهرس المادة بنجاح.\n🔗 الرابط:\n<code>{html.escape(str(url))}</code>",
                 parse_mode="HTML",
             )
         elif isinstance(callback.message, Message):
@@ -814,7 +814,7 @@ async def cb_del_subj_ask(callback: CallbackQuery, callback_data: AdminNav) -> N
         )
         if callback.message:
             await callback.message.answer(
-                f"✅ {status}\nرقم الطلب: <code>{request['id']}</code>",
+                f"✅ {status}\nرقم الطلب: <code>{html.escape(str(request['id']))}</code>",
                 parse_mode="HTML",
             )
         return
@@ -932,7 +932,7 @@ async def cb_adm_pick_dept(callback: CallbackQuery, callback_data: AdminNav, sta
     await state.set_state(AddSubjectState.selecting_year)
 
     text = (
-        f"القسم المحدد: <b>{dept['name']}</b>\n"
+        f"القسم المحدد: <b>{html.escape(str(dept['name']))}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
         "اختر المرحلة الدراسية للمادة:"
     )
@@ -968,7 +968,7 @@ async def cb_subj_pick_year(callback: CallbackQuery, callback_data: AdminNav, st
 
     year_str = YEAR_LABELS.get(year, f"المرحلة {year}")
     text = (
-        f"القسم: <b>{dept_name}</b>\n"
+        f"القسم: <b>{html.escape(str(dept_name))}</b>\n"
         f"المرحلة: <b>{year_str}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
         "اختر الكورس الدراسي للمادة:"
@@ -1013,7 +1013,7 @@ async def cb_subj_pick_course(callback: CallbackQuery, callback_data: AdminNav, 
     text = (
         "<b>إدخال اسم المادة:</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🏛 القسم: <b>{dept_name}</b>\n"
+        f"🏛 القسم: <b>{html.escape(str(dept_name))}</b>\n"
         f"📚 المرحلة: <b>{year_str}</b>\n"
         f"• الفصل: <b>{course_str}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"

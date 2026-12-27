@@ -1,12 +1,15 @@
+import asyncio
 import logging
 from typing import Any
 
 try:
-    from .connections import get_db
+    from .connections import get_db, schema_cache_key
 except ImportError:
-    from database.connections import get_db
+    from database.connections import get_db, schema_cache_key
 
 logger = logging.getLogger(__name__)
+_schema_lock = asyncio.Lock()
+_ready: set[Any] = set()
 
 __all__ = [
     "ensure_main_index_table",
@@ -26,52 +29,65 @@ __all__ = [
 ]
 
 
-async def ensure_main_index_table(db_path: str) -> None:
-    async with get_db(db_path) as conn:
-        await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS main_index_items (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                url TEXT NOT NULL,
-                item_type TEXT NOT NULL DEFAULT 'url',
-                section TEXT NOT NULL DEFAULT 'top',
-                sort_order INTEGER NOT NULL DEFAULT 0,
-                is_active INTEGER NOT NULL DEFAULT 1,
-                text_style TEXT NOT NULL DEFAULT 'normal',
-                link_mode TEXT NOT NULL DEFAULT 'hyperlink',
-                is_pinned INTEGER NOT NULL DEFAULT 0,
-                silent INTEGER NOT NULL DEFAULT 0,
-                caption TEXT NOT NULL DEFAULT '',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            """
-        )
-        async with conn.execute("PRAGMA table_info(main_index_items);") as cur:
-            rows = await cur.fetchall()
-            cols = [r[1] if isinstance(r, tuple) else r["name"] for r in rows]
-            col_defs = {
-                "item_type": "TEXT NOT NULL DEFAULT 'url'",
-                "section": "TEXT NOT NULL DEFAULT 'top'",
-                "sort_order": "INTEGER NOT NULL DEFAULT 0",
-                "is_active": "INTEGER NOT NULL DEFAULT 1",
-                "text_style": "TEXT NOT NULL DEFAULT 'normal'",
-                "link_mode": "TEXT NOT NULL DEFAULT 'hyperlink'",
-                "is_pinned": "INTEGER NOT NULL DEFAULT 0",
-                "silent": "INTEGER NOT NULL DEFAULT 0",
-                "caption": "TEXT NOT NULL DEFAULT ''",
-            }
-            for col_name, col_type in col_defs.items():
-                if col_name not in cols:
-                    try:
-                        await conn.execute(f"ALTER TABLE main_index_items ADD COLUMN {col_name} {col_type};")
-                    except Exception:
-                        pass
+async def ensure_main_index_table(db_path: str, *, force: bool = False) -> None:
+    cache_key = schema_cache_key(db_path)
+    if not force and cache_key is not None and cache_key in _ready:
+        return
 
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_main_index_sort ON main_index_items(sort_order ASC, id ASC);"
-        )
-        await conn.commit()
+    async with _schema_lock:
+        cache_key = schema_cache_key(db_path)
+        if not force and cache_key is not None and cache_key in _ready:
+            return
+
+        async with get_db(db_path) as conn:
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS main_index_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    item_type TEXT NOT NULL DEFAULT 'url',
+                    section TEXT NOT NULL DEFAULT 'top',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    text_style TEXT NOT NULL DEFAULT 'normal',
+                    link_mode TEXT NOT NULL DEFAULT 'hyperlink',
+                    is_pinned INTEGER NOT NULL DEFAULT 0,
+                    silent INTEGER NOT NULL DEFAULT 0,
+                    caption TEXT NOT NULL DEFAULT '',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            async with conn.execute("PRAGMA table_info(main_index_items);") as cur:
+                rows = await cur.fetchall()
+                cols = [r[1] if isinstance(r, tuple) else r["name"] for r in rows]
+                col_defs = {
+                    "item_type": "TEXT NOT NULL DEFAULT 'url'",
+                    "section": "TEXT NOT NULL DEFAULT 'top'",
+                    "sort_order": "INTEGER NOT NULL DEFAULT 0",
+                    "is_active": "INTEGER NOT NULL DEFAULT 1",
+                    "text_style": "TEXT NOT NULL DEFAULT 'normal'",
+                    "link_mode": "TEXT NOT NULL DEFAULT 'hyperlink'",
+                    "is_pinned": "INTEGER NOT NULL DEFAULT 0",
+                    "silent": "INTEGER NOT NULL DEFAULT 0",
+                    "caption": "TEXT NOT NULL DEFAULT ''",
+                }
+                for col_name, col_type in col_defs.items():
+                    if col_name not in cols:
+                        try:
+                            await conn.execute(f"ALTER TABLE main_index_items ADD COLUMN {col_name} {col_type};")
+                        except Exception:
+                            pass
+
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_main_index_sort ON main_index_items(sort_order ASC, id ASC);"
+            )
+            await conn.commit()
+
+        final_key = schema_cache_key(db_path)
+        if final_key is not None:
+            _ready.add(final_key)
 
 
 async def add_index_item(

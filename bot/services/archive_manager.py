@@ -1,3 +1,4 @@
+import html
 import os
 import shutil
 import json
@@ -232,7 +233,7 @@ async def generate_archive_manifest(db_path: str) -> str:
         ]
 
         for d in depts_breakdown:
-            lines.append(f"• <b>{d['name']}</b>: {d['subjects_count']} مادة | {d['lectures_count']} ملف")
+            lines.append(f"• <b>{html.escape(str(d['name']))}</b>: {d['subjects_count']} مادة | {d['lectures_count']} ملف")
 
         return "\n".join(lines)
     except Exception as e:

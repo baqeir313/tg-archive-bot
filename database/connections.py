@@ -7,6 +7,22 @@ import aiosqlite
 logger = logging.getLogger(__name__)
 
 
+def schema_cache_key(db_path: str) -> tuple[str, int, int] | None:
+    """Return a stable (resolved_path, inode, device) cache key for file-backed SQLite DBs.
+
+    Returns None for ':memory:' or non-existent paths so initialization is never skipped.
+    """
+    raw = str(db_path or "").strip()
+    if not raw or raw == ":memory:" or raw.startswith("file:"):
+        return None
+    try:
+        resolved = Path(raw).resolve()
+        st = resolved.stat()
+        return (str(resolved), st.st_ino, st.st_dev)
+    except OSError:
+        return None
+
+
 @asynccontextmanager
 async def get_db(db_path: str) -> AsyncGenerator[aiosqlite.Connection, None]:
     conn = await aiosqlite.connect(db_path, timeout=10.0)
@@ -14,6 +30,9 @@ async def get_db(db_path: str) -> AsyncGenerator[aiosqlite.Connection, None]:
     try:
         await conn.execute("PRAGMA foreign_keys = ON;")
         await conn.execute("PRAGMA busy_timeout = 10000;")
+        await conn.execute("PRAGMA synchronous = NORMAL;")
+        await conn.execute("PRAGMA cache_size = -32000;")
+        await conn.execute("PRAGMA temp_store = MEMORY;")
         yield conn
     except Exception:
         await conn.rollback()
@@ -39,8 +58,9 @@ async def _ensure_column(
 
 
 async def init_db(db_path: str) -> None:
-    db_file = Path(db_path)
-    db_file.parent.mkdir(parents=True, exist_ok=True)
+    if str(db_path).strip() != ":memory:":
+        db_file = Path(db_path)
+        db_file.parent.mkdir(parents=True, exist_ok=True)
 
     async with get_db(db_path) as db:
         await db.execute("PRAGMA journal_mode = WAL;")
@@ -143,6 +163,9 @@ async def init_db(db_path: str) -> None:
                 admin_name TEXT NOT NULL,
                 action_type TEXT NOT NULL,
                 details TEXT NOT NULL,
+                target TEXT DEFAULT '',
+                target_type TEXT DEFAULT '',
+                target_id INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             """
@@ -246,8 +269,31 @@ async def init_db(db_path: str) -> None:
 
         await db.execute(
             """
+            CREATE TABLE IF NOT EXISTS exam_hub_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL DEFAULT ''
+            );
+            """
+        )
+
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_users (
+                user_id INTEGER PRIMARY KEY,
+                full_name TEXT NOT NULL DEFAULT '',
+                username TEXT NOT NULL DEFAULT '',
+                first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_active TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                downloads_count INTEGER NOT NULL DEFAULT 0,
+                is_blocked INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+
+        await db.execute(
+            """
             INSERT OR IGNORE INTO format_templates (
-                target_type, target_id, separator, button_text, 
+                target_type, target_id, separator, button_text,
                 link_style, symbol, symbol_position, header_text
             ) VALUES ('global', 0, '------', 'فتح ↗️', 'hyperlink', '-', 'item', 'Lec Index');
             """
@@ -266,6 +312,10 @@ async def init_db(db_path: str) -> None:
         await _ensure_column(db, "lectures", "custom_symbol", "TEXT DEFAULT NULL")
         await _ensure_column(db, "lectures", "symbol_scope", "TEXT DEFAULT 'both'")
         await _ensure_column(db, "lectures", "link_style", "TEXT DEFAULT NULL")
+
+        await _ensure_column(db, "admin_actions", "target", "TEXT DEFAULT ''")
+        await _ensure_column(db, "admin_actions", "target_type", "TEXT DEFAULT ''")
+        await _ensure_column(db, "admin_actions", "target_id", "INTEGER DEFAULT 0")
 
         await _ensure_column(db, "index_messages", "index_tag", "TEXT")
         try:
@@ -286,18 +336,6 @@ async def init_db(db_path: str) -> None:
             "CREATE INDEX IF NOT EXISTS idx_departments_name ON departments(name COLLATE NOCASE);"
         )
         await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_subjects_lookup ON subjects(department_id, academic_year, course, name COLLATE NOCASE);"
-        )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_subjects_dept ON subjects(department_id);"
-        )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_lectures_subject ON lectures(subject_id);"
-        )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_lectures_kind_num ON lectures(subject_id, content_kind, item_number);"
-        )
-        await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_admin_actions_time ON admin_actions(created_at DESC);"
         )
         await db.execute(
@@ -307,14 +345,22 @@ async def init_db(db_path: str) -> None:
             "CREATE INDEX IF NOT EXISTS idx_main_index_sort ON main_index_items(sort_order ASC, id ASC);"
         )
         await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_message_registry_lookup ON message_registry(entity_type, entity_id);"
-        )
-        await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_import_conflicts_pending ON import_conflicts(admin_id, status);"
         )
-        await db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_pinned_messages_lookup ON pinned_messages(target_type, target_id);"
-        )
+
+        async with db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('student_profiles', 'exam_summaries');"
+        ) as cur:
+            existing_optional = {row[0] for row in await cur.fetchall()}
+
+        if "student_profiles" in existing_optional:
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_student_profiles_lookup ON student_profiles(dept_id, stage, course);"
+            )
+        if "exam_summaries" in existing_optional:
+            await db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_exam_summaries_subject ON exam_summaries(subject_id);"
+            )
 
         await db.commit()
         logger.info("Database initialized successfully at: %s", db_path)

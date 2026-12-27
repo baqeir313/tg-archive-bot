@@ -57,6 +57,14 @@ router.include_router(classroom_review_router)
 fallback_router = Router(name="fallback_router")
 
 
+@fallback_router.callback_query(F.data == "noop")
+async def handle_noop_callbacks(callback: CallbackQuery) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+
+
 @fallback_router.callback_query()
 async def handle_unhandled_callbacks(callback: CallbackQuery) -> None:
     try:
